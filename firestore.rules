@@ -1,0 +1,75 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    // Health check / connection testing
+    match /test/{docId} {
+      allow read: if true;
+    }
+
+    // Customers
+    match /customers/{customerId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(customerId)
+        && incoming().name is string && incoming().name.size() > 0 && incoming().name.size() <= 200
+        && incoming().phone is string && incoming().phone.size() > 0 && incoming().phone.size() <= 50;
+      allow update: if isSignedIn() && isValidId(customerId)
+        && incoming().name is string && incoming().name.size() > 0 && incoming().name.size() <= 200
+        && incoming().phone is string && incoming().phone.size() > 0 && incoming().phone.size() <= 50;
+      allow delete: if isSignedIn() && isValidId(customerId);
+    }
+
+    // Machines
+    match /machines/{machineId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(machineId)
+        && incoming().customerId is string && incoming().customerId.size() <= 128
+        && incoming().machineNo is string && incoming().machineNo.size() > 0 && incoming().machineNo.size() <= 100;
+      allow update: if isSignedIn() && isValidId(machineId)
+        && incoming().machineNo is string && incoming().machineNo.size() > 0 && incoming().machineNo.size() <= 100;
+      allow delete: if isSignedIn() && isValidId(machineId);
+    }
+
+    // Renewal Entries
+    match /entries/{entryId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(entryId)
+        && incoming().days is number && incoming().days > 0
+        && incoming().date is string && incoming().date.size() <= 50
+        && incoming().expiry is string && incoming().expiry.size() <= 50;
+      allow update: if isSignedIn() && isValidId(entryId)
+        && incoming().days is number && incoming().days > 0
+        && incoming().date is string && incoming().date.size() <= 50
+        && incoming().expiry is string && incoming().expiry.size() <= 50;
+      allow delete: if isSignedIn() && isValidId(entryId);
+    }
+
+    // Trash / Recycle Bin
+    match /trash/{trashId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isSignedIn() && isValidId(trashId);
+    }
+
+    // Settings
+    match /settings/{settingId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isSignedIn() && isValidId(settingId);
+    }
+  }
+}

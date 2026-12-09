@@ -1,0 +1,101 @@
+{
+  "entities": {
+    "Customer": {
+      "title": "Customer",
+      "description": "Embroidery machine owner customer details",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "company": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "address": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "name", "phone"]
+    },
+    "Machine": {
+      "title": "Machine",
+      "description": "Customer embroidery machine details",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "machineNo": { "type": "string", "maxLength": 100 },
+        "model": { "type": "string", "maxLength": 150 },
+        "board": { "type": "string", "maxLength": 150 },
+        "password": { "type": "string", "maxLength": 150 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "customerId", "machineNo"]
+    },
+    "Entry": {
+      "title": "Renewal Entry",
+      "description": "Machine renewal record with term and expiry dates",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "machineId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "board": { "type": "string", "maxLength": 150 },
+        "password": { "type": "string", "maxLength": 150 },
+        "days": { "type": "number" },
+        "date": { "type": "string", "maxLength": 50 },
+        "expiry": { "type": "string", "maxLength": 50 },
+        "note": { "type": "string", "maxLength": 500 },
+        "created": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "machineId", "customerId", "password", "days", "date", "expiry"]
+    },
+    "TrashItem": {
+      "title": "Trash Item",
+      "description": "Soft-deleted item in the recycle bin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 50 },
+        "label": { "type": "string", "maxLength": 300 },
+        "item": { "type": "object" },
+        "deleted": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "type", "label", "deleted"]
+    },
+    "AppSettings": {
+      "title": "App Settings",
+      "description": "Company profile, admin settings and preferences",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "address": { "type": "string", "maxLength": 500 },
+        "other": { "type": "string", "maxLength": 1000 },
+        "lang": { "type": "string", "maxLength": 10 },
+        "adminPassword": { "type": "string", "maxLength": 100 },
+        "autoBackupDrive": { "type": "boolean" },
+        "lastBackupTime": { "type": "string", "maxLength": 50 }
+      }
+    }
+  },
+  "firestore": {
+    "/customers/{customerId}": {
+      "schema": "#/entities/Customer",
+      "description": "Customers collection"
+    },
+    "/machines/{machineId}": {
+      "schema": "#/entities/Machine",
+      "description": "Machines collection"
+    },
+    "/entries/{entryId}": {
+      "schema": "#/entities/Entry",
+      "description": "Renewal entries collection"
+    },
+    "/trash/{trashId}": {
+      "schema": "#/entities/TrashItem",
+      "description": "Recycle bin trash items"
+    },
+    "/settings/{settingId}": {
+      "schema": "#/entities/AppSettings",
+      "description": "Application settings"
+    }
+  }
+}
