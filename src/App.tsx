@@ -1149,6 +1149,7 @@ export default function App() {
 
   // Google Sign In
   const handleGoogleSignIn = async () => {
+    if (!currentUserPermissions.isOwnerOrAdmin) return;
     try {
       setAuthError(null);
       showToast('Signing in with Google...');
@@ -1168,6 +1169,7 @@ export default function App() {
 
   // Google Sign Out
   const handleGoogleSignOut = async () => {
+    if (!currentUserPermissions.isOwnerOrAdmin) return;
     await logout();
     setCurrentUser(null);
     setIsLiveSync(false);
@@ -3957,98 +3959,100 @@ export default function App() {
             </div>
           </div>
 
-          {/* Google Drive & Live Cloud Sync Configuration */}
-          <div className="panel">
-            <h2>{t('Google Drive Backup & Sync')}</h2>
-            <div style={{ marginTop: '10px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginBottom: '16px' }}>
-                <div>
-                  <div style={{ fontSize: '15px', fontWeight: 800 }}>
-                    {currentUser ? 'Google Account Connected' : 'Not connected to Google'}
-                  </div>
-                  <div className="hint">
-                    {currentUser
-                      ? 'Live real-time sync with Firebase and automatic backup to Google Drive is active.'
-                      : 'Sign in to sync your data live across devices and enable automatic Google Drive backups.'}
-                  </div>
-                </div>
-                {currentUser ? (
-                  <button className="btn ghost sm" onClick={handleGoogleSignOut}>
-                    {t('Sign Out')}
-                  </button>
-                ) : (
-                  <button className="gsi-material-button" onClick={handleGoogleSignIn}>
-                    <div className="gsi-material-button-state"></div>
-                    <div className="gsi-material-button-content-wrapper">
-                      <div className="gsi-material-button-icon">
-                        <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
-                          <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
-                          <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
-                          <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
-                          <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
-                          <path fill="none" d="M0 0h48v48H0z"></path>
-                        </svg>
-                      </div>
-                      <span className="gsi-material-button-contents">{t('Sign in with Google')}</span>
+          {/* Google Drive & Live Cloud Sync Configuration (Owner / Admin only) */}
+          {currentUserPermissions.isOwnerOrAdmin && (
+            <div className="panel">
+              <h2>{t('Google Drive Backup & Sync')}</h2>
+              <div style={{ marginTop: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginBottom: '16px' }}>
+                  <div>
+                    <div style={{ fontSize: '15px', fontWeight: 800 }}>
+                      {currentUser ? 'Google Account Connected' : 'Not connected to Google'}
                     </div>
+                    <div className="hint">
+                      {currentUser
+                        ? 'Live real-time sync with Firebase and automatic backup to Google Drive is active.'
+                        : 'Sign in to sync your data live across devices and enable automatic Google Drive backups.'}
+                    </div>
+                  </div>
+                  {currentUser ? (
+                    <button className="btn ghost sm" onClick={handleGoogleSignOut}>
+                      {t('Sign Out')}
+                    </button>
+                  ) : (
+                    <button className="gsi-material-button" onClick={handleGoogleSignIn}>
+                      <div className="gsi-material-button-state"></div>
+                      <div className="gsi-material-button-content-wrapper">
+                        <div className="gsi-material-button-icon">
+                          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
+                            <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                            <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                            <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                            <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                            <path fill="none" d="M0 0h48v48H0z"></path>
+                          </svg>
+                        </div>
+                        <span className="gsi-material-button-contents">{t('Sign in with Google')}</span>
+                      </div>
+                    </button>
+                  )}
+                </div>
+                {authError && !currentUser && (
+                  <div style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '10px', background: '#fef2f2', border: '1px solid #fecaca', color: '#b42318', fontSize: '13.5px' }}>
+                    {authError}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '14px' }}>
+                  <button
+                    type="button"
+                    className="btn green"
+                    onClick={handleManualDriveBackup}
+                    disabled={isBackingUpDrive}
+                  >
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                    <span>{isBackingUpDrive ? 'Backing up...' : t('Backup to Google Drive')}</span>
                   </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={handleOpenDriveRestore}
+                  >
+                    {t('Restore from Google Drive')}
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 0' }}>
+                  <input
+                    type="checkbox"
+                    id="autoDriveCheck"
+                    className="checkbox"
+                    checked={!!dbState.settings?.autoBackupDrive}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setDbState(prev => ({
+                        ...prev,
+                        settings: { ...prev.settings, autoBackupDrive: checked },
+                      }));
+                      if (currentUser) {
+                        setDoc(doc(db, 'settings', 'config'), { autoBackupDrive: checked }, { merge: true });
+                      }
+                      showToast(checked ? 'Automatic Google Drive backup enabled' : 'Automatic backup disabled');
+                    }}
+                  />
+                  <label htmlFor="autoDriveCheck" style={{ cursor: 'pointer' }}>
+                    {t('Automatic Drive Backup')} (automatically saves snapshots to Google Drive on data changes)
+                  </label>
+                </div>
+
+                {dbState.settings?.lastDriveBackupTime && (
+                  <div className="hint">
+                    Last backup uploaded: <b>{dbState.settings.lastDriveBackupFile}</b> at {dbState.settings.lastDriveBackupTime}
+                  </div>
                 )}
               </div>
-              {authError && !currentUser && (
-                <div style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '10px', background: '#fef2f2', border: '1px solid #fecaca', color: '#b42318', fontSize: '13.5px' }}>
-                  {authError}
-                </div>
-              )}
-
-              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '14px' }}>
-                <button
-                  type="button"
-                  className="btn green"
-                  onClick={handleManualDriveBackup}
-                  disabled={isBackingUpDrive}
-                >
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                  <span>{isBackingUpDrive ? 'Backing up...' : t('Backup to Google Drive')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={handleOpenDriveRestore}
-                >
-                  {t('Restore from Google Drive')}
-                </button>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 0' }}>
-                <input
-                  type="checkbox"
-                  id="autoDriveCheck"
-                  className="checkbox"
-                  checked={!!dbState.settings?.autoBackupDrive}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setDbState(prev => ({
-                      ...prev,
-                      settings: { ...prev.settings, autoBackupDrive: checked },
-                    }));
-                    if (currentUser) {
-                      setDoc(doc(db, 'settings', 'config'), { autoBackupDrive: checked }, { merge: true });
-                    }
-                    showToast(checked ? 'Automatic Google Drive backup enabled' : 'Automatic backup disabled');
-                  }}
-                />
-                <label htmlFor="autoDriveCheck" style={{ cursor: 'pointer' }}>
-                  {t('Automatic Drive Backup')} (automatically saves snapshots to Google Drive on data changes)
-                </label>
-              </div>
-
-              {dbState.settings?.lastDriveBackupTime && (
-                <div className="hint">
-                  Last backup uploaded: <b>{dbState.settings.lastDriveBackupFile}</b> at {dbState.settings.lastDriveBackupTime}
-                </div>
-              )}
             </div>
-          </div>
+          )}
 
           {/* Company Settings Form */}
           <div className="panel">
