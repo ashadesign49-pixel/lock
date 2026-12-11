@@ -101,13 +101,7 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      // In Firebase Auth popup, GoogleAuthProvider credential gives OAuth token
-      // If credential.accessToken is undefined, user is still authenticated to Firebase
-      cachedAccessToken = (credential as any)?.accessToken || null;
-    } else {
-      cachedAccessToken = credential.accessToken;
-    }
+    cachedAccessToken = credential?.accessToken || (credential as any)?.accessToken || null;
     return { user: result.user, accessToken: cachedAccessToken || '' };
   } catch (error: any) {
     console.error('Sign in error:', error);
