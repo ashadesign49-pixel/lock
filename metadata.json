@@ -1,5 +1,5 @@
 {
-  "name": "StitchCare - Machine Renewal Manager",
+  "name": "Embroidery Machine - Renewal Manager",
   "description": "Embroidery machine renewal and warranty manager with live cloud sync and automated Google Drive backup.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

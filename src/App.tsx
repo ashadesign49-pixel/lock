@@ -5,6 +5,7 @@ import {
   setDoc,
   deleteDoc,
   onSnapshot,
+  getDoc,
   getDocs,
   writeBatch
 } from 'firebase/firestore';
@@ -31,7 +32,9 @@ import {
   TrashItem,
   Settings,
   StitchCareDB,
-  DriveBackupFile
+  DriveBackupFile,
+  UserAccount,
+  UserPermissions
 } from './types';
 
 const DBKEY = 'stitchcare_embroidery_manager_v2';
@@ -239,7 +242,17 @@ const BN: Record<string, string> = {
   "Automatic Drive Backup": "স্বয়ংক্রিয় ড্রাইভ ব্যাকআপ",
   "Cloud Synced (Live)": "ক্লাউড সিঙ্কড (লাইভ)",
   "Sign in with Google": "গুগল দিয়ে সাইন ইন করুন",
-  "Sign Out": "সাইন আউট"
+  "Sign Out": "সাইন আউট",
+  "User Management": "ইউজার ম্যানেজমেন্ট",
+  "Add User": "নতুন ইউজার যোগ করুন",
+  "Edit User": "ইউজার এডিট",
+  "Role": "রোল",
+  "Permissions": "পারমিশন",
+  "Email": "ইমেইল",
+  "User saved successfully": "ইউজার সফলভাবে সেভ হয়েছে",
+  "User deleted": "ইউজার মুছে ফেলা হয়েছে",
+  "Enter the admin password to edit this user.": "এই ইউজার এডিট করতে অ্যাডমিন পাসওয়ার্ড দিন।",
+  "Enter the admin password to delete this user.": "এই ইউজার মুছতে অ্যাডমিন পাসওয়ার্ড দিন।"
 };
 
 const BN_PATTERNS: [string, string, number][] = [
@@ -268,6 +281,7 @@ export default function App() {
       machines: [],
       entries: [],
       trash: [],
+      users: [],
       settings: { lang: 'en', autoBackupDrive: true },
       adminPassword: '1234',
     };
@@ -351,6 +365,489 @@ export default function App() {
     title: string;
     htmlContent: string;
   }>({ isOpen: false, title: '', htmlContent: '' });
+
+  // User Management State
+  const defaultPermissions: UserPermissions = {
+    pages: { dashboard: true, customers: true, machines: true, entry: true, reports: true, settings: true },
+    actions: { add: true, edit: true, delete: true, pdf: true }
+  };
+  const [isUserModalOpen, setIsUserModalOpen] = useState(false);
+  const [userEditId, setUserEditId] = useState<string | null>(null);
+  const [uName, setUName] = useState('');
+  const [uEmail, setUEmail] = useState('');
+  const [uPassword, setUPassword] = useState('');
+  const [uRole, setURole] = useState<string>('Staff');
+  const [uPermissions, setUPermissions] = useState<UserPermissions>(defaultPermissions);
+
+  // App Login System State
+  const [appUser, setAppUser] = useState<{
+    email: string;
+    name: string;
+    role: string;
+    permissions: UserPermissions;
+  } | null>(() => {
+    try {
+      const saved = localStorage.getItem('embroidery_app_session');
+      if (saved) return JSON.parse(saved);
+    } catch (e) {}
+    return null;
+  });
+
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (appUser) {
+      localStorage.setItem('embroidery_app_session', JSON.stringify(appUser));
+    } else {
+      localStorage.removeItem('embroidery_app_session');
+    }
+  }, [appUser]);
+
+  const effectiveOwnerEmail = (dbState.settings?.ownerEmail || 'itawhid27apk@gmail.com').trim().toLowerCase();
+  const effectiveOwnerName = (dbState.settings?.ownerName || 'Admin').trim();
+  const isOwnerConfigured = Boolean(dbState.settings?.ownerEmail);
+
+  const handleAppLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    const em = loginEmail.trim().toLowerCase();
+    const pw = loginPassword.trim();
+
+    const adminPass = dbState.settings?.adminPassword || dbState.adminPassword || '1234';
+
+    if (em === effectiveOwnerEmail && pw === adminPass) {
+      const ownerSession = {
+        email: effectiveOwnerEmail,
+        name: effectiveOwnerName,
+        role: 'Admin',
+        permissions: defaultPermissions
+      };
+      setAppUser(ownerSession);
+      showToast(isBn ? 'লগইন সফল হয়েছে' : 'Successfully logged in');
+      return;
+    }
+
+    const foundUser = (dbState.users || []).find(u => u.email.toLowerCase() === em && u.password === pw);
+    if (foundUser) {
+      const userSession = {
+        email: foundUser.email,
+        name: foundUser.name,
+        role: foundUser.role,
+        permissions: foundUser.permissions || defaultPermissions
+      };
+      setAppUser(userSession);
+      showToast(`Welcome back, ${foundUser.name}!`);
+      return;
+    }
+
+    setLoginError('Invalid Gmail or Password. Please check and try again.');
+  };
+
+  const handleAppLogout = () => {
+    setAppUser(null);
+    setLoginEmail('');
+    setLoginPassword('');
+    setAuthMode('login');
+    showToast('Logged out successfully');
+  };
+
+  // Forgot Password & Account Setup State
+  const [authMode, setAuthMode] = useState<'login' | 'forgot' | 'setup'>('login');
+  const [setupName, setSetupName] = useState('');
+  const [setupEmail, setSetupEmail] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupLoading, setSetupLoading] = useState(false);
+  const [forgotStep, setForgotStep] = useState<'email' | 'verify' | 'reset'>('email');
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotOtp, setForgotOtp] = useState('');
+  const [forgotNewPass, setForgotNewPass] = useState('');
+  const [forgotConfirmPass, setForgotConfirmPass] = useState('');
+  const [forgotError, setForgotError] = useState<string | null>(null);
+  const [forgotSuccess, setForgotSuccess] = useState<string | null>(null);
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [otpSentViaEmail, setOtpSentViaEmail] = useState(false);
+  const [otpNeedsConfig, setOtpNeedsConfig] = useState(false);
+  const [otpResendTimer, setOtpResendTimer] = useState(0);
+  const [verifiedEmail, setVerifiedEmail] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (otpResendTimer <= 0) return;
+    const id = setTimeout(() => setOtpResendTimer(prev => Math.max(0, prev - 1)), 1000);
+    return () => clearTimeout(id);
+  }, [otpResendTimer]);
+
+  const openAccountSetup = () => {
+    if (isOwnerConfigured) return;
+    setAuthMode('setup');
+    setSetupName('');
+    setSetupEmail('');
+    setSetupPassword('');
+    setSetupConfirmPassword('');
+    setSetupError(null);
+    setLoginError(null);
+  };
+
+  const handleAccountSetupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isOwnerConfigured) {
+      setSetupError(isBn ? 'অ্যাকাউন্ট ইতিমধ্যে তৈরি করা হয়েছে।' : 'Account has already been set up.');
+      return;
+    }
+    setSetupError(null);
+
+    const name = setupName.trim();
+    const em = setupEmail.trim().toLowerCase();
+    const pw = setupPassword.trim();
+    const cpw = setupConfirmPassword.trim();
+
+    if (!name) {
+      setSetupError(isBn ? 'অনুগ্রহ করে নাম লিখুন।' : 'Please enter your name.');
+      return;
+    }
+    if (!em || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+      setSetupError(isBn ? 'সঠিক Gmail ঠিকানা দিন।' : 'Please enter a valid Gmail address.');
+      return;
+    }
+    if (pw.length < 4) {
+      setSetupError(isBn ? 'পাসওয়ার্ড কমপক্ষে ৪ অক্ষরের হতে হবে।' : 'Password must be at least 4 characters.');
+      return;
+    }
+    if (pw !== cpw) {
+      setSetupError(isBn ? 'দুইটি পাসওয়ার্ড মিলছে না।' : 'Passwords do not match.');
+      return;
+    }
+    if ((dbState.users || []).some(u => u.email.toLowerCase() === em)) {
+      setSetupError(isBn ? 'এই জিমেইলটি ইতিমধ্যে ব্যবহার করা হয়েছে।' : 'This Gmail is already used.');
+      return;
+    }
+
+    try {
+      setSetupLoading(true);
+      setDbState(prev => ({
+        ...prev,
+        adminPassword: pw,
+        settings: {
+          ...prev.settings,
+          ownerName: name,
+          ownerEmail: em,
+          adminPassword: pw,
+        },
+      }));
+
+      if (auth.currentUser || currentUser) {
+        await setDoc(
+          doc(db, 'settings', 'config'),
+          { ownerName: name, ownerEmail: em, adminPassword: pw },
+          { merge: true }
+        );
+      }
+
+      setAppUser({
+        email: em,
+        name,
+        role: 'Admin',
+        permissions: defaultPermissions,
+      });
+      setAuthMode('login');
+      setSetupName('');
+      setSetupEmail('');
+      setSetupPassword('');
+      setSetupConfirmPassword('');
+      showToast(isBn ? 'অ্যাকাউন্ট সফলভাবে তৈরি হয়েছে!' : 'Account created successfully!');
+    } catch (err: any) {
+      setSetupError(err?.message || (isBn ? 'অ্যাকাউন্ট তৈরি ব্যর্থ হয়েছে।' : 'Failed to create account.'));
+    } finally {
+      setSetupLoading(false);
+    }
+  };
+
+  const openForgotPassword = () => {
+    setAuthMode('forgot');
+    setForgotStep('email');
+    setForgotEmail(loginEmail.trim());
+    setForgotOtp('');
+    setForgotNewPass('');
+    setForgotConfirmPass('');
+    setForgotError(null);
+    setForgotSuccess(null);
+    setOtpSentViaEmail(false);
+    setOtpNeedsConfig(false);
+    setVerifiedEmail(null);
+  };
+
+  const handleSendRecoveryOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setForgotError(null);
+    setForgotSuccess(null);
+
+    const em = forgotEmail.trim().toLowerCase();
+    if (!em || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+      setForgotError(isBn ? 'সঠিক Gmail ঠিকানা দিন।' : 'Please enter a valid Gmail address.');
+      return;
+    }
+
+    const isOwner = em === effectiveOwnerEmail;
+    const matchedUser = (dbState.users || []).find(u => u.email.toLowerCase() === em);
+
+    if (!isOwner && !matchedUser && (currentUser || (dbState.users || []).length > 0)) {
+      setForgotError(isBn ? 'এই জিমেইল দিয়ে কোনো অ্যাকাউন্ট পাওয়া যায়নি।' : 'No account found with this Gmail address.');
+      return;
+    }
+
+    try {
+      setForgotLoading(true);
+      const res = await fetch('/api/otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: em }),
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (res.status === 404 || !contentType.includes('application/json')) {
+        setOtpSentViaEmail(false);
+        setOtpNeedsConfig(true);
+        setForgotStep('verify');
+        return;
+      }
+
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setOtpSentViaEmail(true);
+        setOtpNeedsConfig(false);
+        setForgotStep('verify');
+        setOtpResendTimer(60);
+        setForgotSuccess(
+          isBn
+            ? `${em} ঠিকানায় ৬ সংখ্যার OTP পাঠানো হয়েছে।`
+            : `A 6-digit verification code has been sent to ${em}.`
+        );
+      } else if (data.mode === 'unconfigured') {
+        setOtpSentViaEmail(false);
+        setOtpNeedsConfig(true);
+        setForgotStep('verify');
+      } else {
+        setForgotError(data.error || (isBn ? 'OTP পাঠানো যায়নি।' : 'Failed to send verification code.'));
+      }
+    } catch {
+      setOtpSentViaEmail(false);
+      setOtpNeedsConfig(true);
+      setForgotStep('verify');
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const handleVerifyRecoveryOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotError(null);
+    setForgotSuccess(null);
+
+    const em = forgotEmail.trim().toLowerCase();
+    const otp = forgotOtp.trim();
+    if (!/^\d{6}$/.test(otp)) {
+      setForgotError(isBn ? '৬ সংখ্যার সঠিক OTP দিন।' : 'Please enter the 6-digit verification code.');
+      return;
+    }
+
+    try {
+      setForgotLoading(true);
+      const res = await fetch('/api/otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: em, otp }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok && data.verified) {
+        setVerifiedEmail(em);
+        setForgotStep('reset');
+        setForgotError(null);
+        setForgotSuccess(
+          isBn
+            ? 'OTP যাচাই সফল হয়েছে। এখন নতুন পাসওয়ার্ড সেট করুন।'
+            : 'Verification successful! Set your new password below.'
+        );
+      } else {
+        setForgotError(data.error || (isBn ? 'ভুল বা মেয়াদোত্তীর্ণ OTP কোড।' : 'Incorrect or expired verification code.'));
+      }
+    } catch {
+      setForgotError(isBn ? 'সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে।' : 'Failed to verify code with server.');
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const handleVerifyRecoveryWithGoogle = async () => {
+    setForgotError(null);
+    setForgotSuccess(null);
+    const targetEm = forgotEmail.trim().toLowerCase();
+
+    try {
+      setForgotLoading(true);
+      const res = await googleSignIn(targetEm);
+      if (!res?.user?.email) {
+        setForgotError(isBn ? 'গুগল ভেরিফিকেশন সম্পন্ন হয়নি।' : 'Google verification did not complete.');
+        return;
+      }
+
+      const signedEm = res.user.email.trim().toLowerCase();
+      if (signedEm !== targetEm) {
+        const isOwner = signedEm === effectiveOwnerEmail;
+        let isExistingUser = (dbState.users || []).some(u => u.email.toLowerCase() === signedEm);
+        if (!isExistingUser && !isOwner) {
+          try {
+            const snap = await getDocs(collection(db, 'users'));
+            const fetchedUsers: UserAccount[] = [];
+            snap.forEach(d => fetchedUsers.push(d.data() as UserAccount));
+            if (fetchedUsers.length > 0) {
+              setDbState(prev => ({ ...prev, users: fetchedUsers }));
+            }
+            isExistingUser = fetchedUsers.some(u => u.email.toLowerCase() === signedEm);
+          } catch {}
+        }
+
+        if (isOwner || isExistingUser) {
+          setForgotEmail(signedEm);
+          setCurrentUser(res.user);
+          setVerifiedEmail(signedEm);
+          setForgotStep('reset');
+          setForgotSuccess(
+            isBn
+              ? `Google অ্যাকাউন্ট (${signedEm}) যাচাই সফল হয়েছে! নতুন পাসওয়ার্ড সেট করুন।`
+              : `Google account (${signedEm}) verified! Set your new password below.`
+          );
+          return;
+        }
+
+        setForgotError(
+          isBn
+            ? `আপনি গুগল পপ-আপে ${signedEm} অ্যাকাউন্টটি সিলেক্ট করেছেন, কিন্তু বক্সে ${targetEm} দিয়েছিলেন। অনুগ্রহ করে আবার বাটনে চাপ দিয়ে গুগল পপ-আপ থেকে ${targetEm} অ্যাকাউন্টটি বেছে নিন।`
+            : `Signed in as ${signedEm}, which does not match ${targetEm}. Please click again and select ${targetEm} in the Google popup.`
+        );
+        return;
+      }
+
+      if (targetEm !== effectiveOwnerEmail) {
+        let userExists = (dbState.users || []).some(u => u.email.toLowerCase() === targetEm);
+        if (!userExists) {
+          const snap = await getDocs(collection(db, 'users'));
+          const fetchedUsers: UserAccount[] = [];
+          snap.forEach(d => fetchedUsers.push(d.data() as UserAccount));
+          if (fetchedUsers.length > 0) {
+            setDbState(prev => ({ ...prev, users: fetchedUsers }));
+          }
+          userExists = fetchedUsers.some(u => u.email.toLowerCase() === targetEm);
+        }
+        if (!userExists) {
+          setForgotError(isBn ? 'এই জিমেইল দিয়ে কোনো ইউজার অ্যাকাউন্ট পাওয়া যায়নি।' : 'No user account found with this Gmail address.');
+          return;
+        }
+      }
+
+      setCurrentUser(res.user);
+      setVerifiedEmail(targetEm);
+      setForgotStep('reset');
+      setForgotSuccess(
+        isBn
+          ? 'গুগল অ্যাকাউন্ট যাচাই হয়েছে। এখন নতুন পাসওয়ার্ড সেট করুন।'
+          : 'Google account verified! Set your new password below.'
+      );
+    } catch (err: any) {
+      setForgotError(formatAuthError(err));
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotError(null);
+
+    const em = (verifiedEmail || '').trim().toLowerCase();
+    if (!em || em !== forgotEmail.trim().toLowerCase()) {
+      setForgotError(isBn ? 'অনুগ্রহ করে প্রথমে জিমেইল যাচাই করুন।' : 'Please complete Gmail verification first.');
+      return;
+    }
+    if (forgotNewPass.length < 4) {
+      setForgotError(isBn ? 'পাসওয়ার্ড কমপক্ষে ৪ অক্ষরের হতে হবে।' : 'Password must be at least 4 characters.');
+      return;
+    }
+    if (forgotNewPass !== forgotConfirmPass) {
+      setForgotError(isBn ? 'দুইটি পাসওয়ার্ড মিলছে না।' : 'Passwords do not match.');
+      return;
+    }
+
+    try {
+      setForgotLoading(true);
+      if (em === effectiveOwnerEmail) {
+        setDbState(prev => ({
+          ...prev,
+          adminPassword: forgotNewPass,
+          settings: { ...prev.settings, adminPassword: forgotNewPass },
+        }));
+        if (auth.currentUser || currentUser) {
+          await setDoc(doc(db, 'settings', 'config'), { adminPassword: forgotNewPass }, { merge: true });
+        }
+      } else {
+        const targetUser = (dbState.users || []).find(u => u.email.toLowerCase() === em);
+        if (!targetUser) {
+          setForgotError(isBn ? 'ইউজার পাওয়া যায়নি।' : 'User account not found.');
+          return;
+        }
+        setDbState(prev => ({
+          ...prev,
+          users: prev.users.map(u => (u.id === targetUser.id ? { ...u, password: forgotNewPass } : u)),
+        }));
+        if (auth.currentUser || currentUser) {
+          await setDoc(doc(db, 'users', targetUser.id), { password: forgotNewPass }, { merge: true });
+        }
+      }
+
+      setAuthMode('login');
+      setForgotStep('email');
+      setLoginEmail(em);
+      setLoginPassword('');
+      setLoginError(null);
+      setForgotNewPass('');
+      setForgotConfirmPass('');
+      setForgotOtp('');
+      setVerifiedEmail(null);
+      showToast(
+        isBn
+          ? 'পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে! নতুন পাসওয়ার্ড দিয়ে লগইন করুন।'
+          : 'Password recovered successfully! Sign in with your new password.'
+      );
+    } catch (err: any) {
+      setForgotError(err?.message || (isBn ? 'পাসওয়ার্ড আপডেট ব্যর্থ হয়েছে।' : 'Failed to update password.'));
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const currentUserPermissions = useMemo(() => {
+    if (!appUser) {
+      return {
+        isOwnerOrAdmin: false,
+        pages: defaultPermissions.pages,
+        actions: defaultPermissions.actions
+      };
+    }
+    if (appUser.email.trim().toLowerCase() === effectiveOwnerEmail || appUser.role === 'Admin') {
+      return {
+        isOwnerOrAdmin: true,
+        pages: appUser.permissions?.pages || defaultPermissions.pages,
+        actions: appUser.permissions?.actions || defaultPermissions.actions
+      };
+    }
+    return {
+      isOwnerOrAdmin: false,
+      pages: appUser.permissions?.pages || defaultPermissions.pages,
+      actions: appUser.permissions?.actions || defaultPermissions.actions
+    };
+  }, [appUser, effectiveOwnerEmail]);
 
   // Settings Forms
   const [sName, setSName] = useState(dbState.settings?.name || '');
@@ -457,11 +954,22 @@ export default function App() {
           dbState.machines.forEach(m => batch.set(doc(db, 'machines', m.id), m));
           dbState.entries.forEach(e => batch.set(doc(db, 'entries', e.id), e));
           dbState.trash.forEach(tr => batch.set(doc(db, 'trash', tr.id), tr));
+          if (Array.isArray(dbState.users)) {
+            dbState.users.forEach(u => batch.set(doc(db, 'users', u.id), u));
+          }
           batch.set(doc(db, 'settings', 'config'), {
             ...dbState.settings,
             adminPassword: dbState.adminPassword || '1234',
           });
           await batch.commit();
+        } else {
+          const settingsSnap = await getDoc(doc(db, 'settings', 'config'));
+          if (!settingsSnap.exists() && (dbState.settings?.ownerEmail || dbState.adminPassword)) {
+            await setDoc(doc(db, 'settings', 'config'), {
+              ...dbState.settings,
+              adminPassword: dbState.settings?.adminPassword || dbState.adminPassword || '1234',
+            }, { merge: true });
+          }
         }
       } catch (err) {
         console.warn('Seeding check:', err);
@@ -497,6 +1005,13 @@ export default function App() {
       setDbState(prev => ({ ...prev, trash: items }));
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'trash'));
 
+    // Listen to users
+    const unsubUsers = onSnapshot(collection(db, 'users'), (snap) => {
+      const items: UserAccount[] = [];
+      snap.forEach(d => items.push(d.data() as UserAccount));
+      setDbState(prev => ({ ...prev, users: items }));
+    }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
+
     // Listen to settings
     const unsubSettings = onSnapshot(doc(db, 'settings', 'config'), (snap) => {
       if (snap.exists()) {
@@ -517,6 +1032,7 @@ export default function App() {
       unsubMach();
       unsubEntries();
       unsubTrash();
+      unsubUsers();
       unsubSettings();
     };
   }, [currentUser]);
@@ -761,6 +1277,80 @@ export default function App() {
     };
     reader.readAsText(file);
     e.target.value = '';
+  };
+
+  // User Management Actions
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = userEditId || uid();
+    const newUser: UserAccount = {
+      id,
+      name: uName.trim(),
+      email: uEmail.trim(),
+      password: uPassword.trim(),
+      role: uRole,
+      permissions: uPermissions,
+      createdAt: new Date().toISOString(),
+    };
+
+    setDbState(prev => {
+      const exists = prev.users.some(u => u.id === id);
+      return {
+        ...prev,
+        users: exists
+          ? prev.users.map(u => (u.id === id ? newUser : u))
+          : [...prev.users, newUser],
+      };
+    });
+
+    if (currentUser) {
+      try {
+        await setDoc(doc(db, 'users', id), newUser);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `users/${id}`);
+      }
+    }
+
+    setIsUserModalOpen(false);
+    setUserEditId(null);
+    setUName('');
+    setUEmail('');
+    setUPassword('');
+    setURole('Staff');
+    setUPermissions(defaultPermissions);
+    showToast('User saved successfully');
+  };
+
+  const handleEditUser = (id: string) => {
+    requestAdmin('Enter the admin password to edit this user.', () => {
+      const u = dbState.users.find(x => x.id === id);
+      if (!u) return;
+      setUserEditId(u.id);
+      setUName(u.name);
+      setUEmail(u.email);
+      setUPassword(u.password || '');
+      setURole(u.role);
+      setUPermissions(u.permissions || defaultPermissions);
+      setIsUserModalOpen(true);
+    });
+  };
+
+  const handleDeleteUser = (id: string) => {
+    requestAdmin('Enter the admin password to delete this user.', async () => {
+      setDbState(prev => ({
+        ...prev,
+        users: prev.users.filter(u => u.id !== id),
+      }));
+
+      if (currentUser) {
+        try {
+          await deleteDoc(doc(db, 'users', id));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `users/${id}`);
+        }
+      }
+      showToast('User deleted');
+    });
   };
 
   // Customer Actions
@@ -1185,7 +1775,11 @@ export default function App() {
       return;
     }
 
-    setDbState(prev => ({ ...prev, adminPassword: newAdminPass }));
+    setDbState(prev => ({
+      ...prev,
+      adminPassword: newAdminPass,
+      settings: { ...prev.settings, adminPassword: newAdminPass },
+    }));
 
     if (currentUser) {
       try {
@@ -1318,6 +1912,631 @@ export default function App() {
       .slice(0, 8);
   }, [dbState.entries]);
 
+  if (!appUser) {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
+        fontFamily: "'Plus Jakarta Sans', 'Hind Siliguri', sans-serif",
+        padding: '20px'
+      }}>
+        {toastMessage && (
+          <div className="toast no-print" role="status">
+            {toastMessage}
+          </div>
+        )}
+        <div style={{
+          width: '100%',
+          maxWidth: '420px',
+          background: '#ffffff',
+          borderRadius: '20px',
+          boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.3), 0 10px 10px -5px rgba(0, 0, 0, 0.2)',
+          padding: '32px',
+          boxSizing: 'border-box',
+          position: 'relative'
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '8px' }}>
+            <button
+              type="button"
+              onClick={() => handleLanguageChange(isBn ? 'en' : 'bn')}
+              style={{
+                background: '#f1f5f9',
+                border: '1px solid #cbd5e1',
+                borderRadius: '8px',
+                padding: '4px 10px',
+                fontSize: '12px',
+                fontWeight: 700,
+                color: '#334155',
+                cursor: 'pointer'
+              }}
+            >
+              {isBn ? 'EN' : 'বাংলা'}
+            </button>
+          </div>
+
+          <div style={{ textAlign: 'center', marginBottom: '24px' }}>
+            <div style={{
+              width: '56px',
+              height: '56px',
+              borderRadius: '16px',
+              background: '#0f172a',
+              color: '#ffffff',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontSize: '22px',
+              fontWeight: 800,
+              marginBottom: '12px',
+              boxShadow: '0 10px 15px -3px rgba(15, 23, 42, 0.3)'
+            }}>
+              EM
+            </div>
+            <h1 style={{ fontSize: '24px', fontWeight: 800, color: '#0f172a', margin: 0 }}>Embroidery Machine</h1>
+          </div>
+
+          {authMode === 'login' ? (
+            <>
+              {loginError && (
+                <div style={{
+                  marginBottom: '18px',
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  color: '#b42318',
+                  fontSize: '13.5px',
+                  fontWeight: 500,
+                  textAlign: 'center'
+                }}>
+                  {loginError}
+                </div>
+              )}
+
+              <form onSubmit={handleAppLogin}>
+                <div style={{ marginBottom: '16px' }}>
+                  <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                    {isBn ? 'Gmail ঠিকানা' : 'Gmail Address'}
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="name@gmail.com"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '14.5px',
+                      outline: 'none',
+                      boxSizing: 'border-box'
+                    }}
+                  />
+                </div>
+
+                <div style={{ marginBottom: '12px' }}>
+                  <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                    {isBn ? 'পাসওয়ার্ড' : 'Password'}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="••••••••"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '14.5px',
+                      outline: 'none',
+                      boxSizing: 'border-box'
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '20px' }}>
+                  <button
+                    type="button"
+                    onClick={openForgotPassword}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#2563eb',
+                      fontSize: '13px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      padding: 0
+                    }}
+                  >
+                    {isBn ? 'পাসওয়ার্ড ভুলে গেছেন?' : 'Forgot Password?'}
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  style={{
+                    width: '100%',
+                    padding: '13px',
+                    borderRadius: '10px',
+                    background: '#0f172a',
+                    color: '#ffffff',
+                    border: 'none',
+                    fontSize: '15px',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    boxShadow: '0 4px 6px -1px rgba(15, 23, 42, 0.2)'
+                  }}
+                >
+                  {isBn ? 'সাইন ইন' : 'Sign In'}
+                </button>
+              </form>
+
+              {!isOwnerConfigured && (
+                <div style={{ marginTop: '16px', textAlign: 'center' }}>
+                  <button
+                    type="button"
+                    onClick={openAccountSetup}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#2563eb',
+                      fontSize: '13.5px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      padding: 0
+                    }}
+                  >
+                    {isBn ? 'অ্যাকাউন্ট তৈরি করুন' : 'Create Account'}
+                  </button>
+                </div>
+              )}
+            </>
+          ) : authMode === 'setup' ? (
+            <div>
+              <h2 style={{ fontSize: '17px', fontWeight: 800, color: '#0f172a', margin: '0 0 14px 0', textAlign: 'center' }}>
+                {isBn ? 'অ্যাকাউন্ট তৈরি করুন' : 'Create Account'}
+              </h2>
+
+              {setupError && (
+                <div style={{
+                  marginBottom: '14px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  background: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  color: '#b42318',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  textAlign: 'center'
+                }}>
+                  {setupError}
+                </div>
+              )}
+
+              <form onSubmit={handleAccountSetupSubmit}>
+                <div style={{ marginBottom: '14px' }}>
+                  <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                    {isBn ? 'নাম' : 'Name'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={setupName}
+                    onChange={(e) => setSetupName(e.target.value)}
+                    placeholder={isBn ? 'আপনার নাম লিখুন' : 'Your full name'}
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '14.5px',
+                      outline: 'none',
+                      boxSizing: 'border-box'
+                    }}
+                  />
+                </div>
+
+                <div style={{ marginBottom: '14px' }}>
+                  <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                    {isBn ? 'Gmail ঠিকানা' : 'Gmail Address'}
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={setupEmail}
+                    onChange={(e) => setSetupEmail(e.target.value)}
+                    placeholder="name@gmail.com"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '14.5px',
+                      outline: 'none',
+                      boxSizing: 'border-box'
+                    }}
+                  />
+                </div>
+
+                <div style={{ marginBottom: '14px' }}>
+                  <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                    {isBn ? 'পাসওয়ার্ড' : 'Password'}
+                  </label>
+                  <input
+                    type="password"
+                    minLength={4}
+                    required
+                    value={setupPassword}
+                    onChange={(e) => setSetupPassword(e.target.value)}
+                    placeholder="••••••••"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '14.5px',
+                      outline: 'none',
+                      boxSizing: 'border-box'
+                    }}
+                  />
+                </div>
+
+                <div style={{ marginBottom: '18px' }}>
+                  <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                    {isBn ? 'পাসওয়ার্ড নিশ্চিত করুন' : 'Confirm Password'}
+                  </label>
+                  <input
+                    type="password"
+                    minLength={4}
+                    required
+                    value={setupConfirmPassword}
+                    onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                    placeholder="••••••••"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '14.5px',
+                      outline: 'none',
+                      boxSizing: 'border-box'
+                    }}
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={setupLoading}
+                  style={{
+                    width: '100%',
+                    padding: '13px',
+                    borderRadius: '10px',
+                    background: '#0f172a',
+                    color: '#ffffff',
+                    border: 'none',
+                    fontSize: '14.5px',
+                    fontWeight: 700,
+                    cursor: setupLoading ? 'not-allowed' : 'pointer',
+                    opacity: setupLoading ? 0.7 : 1
+                  }}
+                >
+                  {setupLoading
+                    ? (isBn ? 'তৈরি হচ্ছে...' : 'Creating...')
+                    : (isBn ? 'অ্যাকাউন্ট তৈরি করুন' : 'Create Account')}
+                </button>
+              </form>
+
+              <div style={{ textAlign: 'center', marginTop: '16px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setSetupError(null);
+                  }}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: '#64748b',
+                    fontSize: '13.5px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  ← {isBn ? 'লগইনে ফিরে যান' : 'Back to Sign In'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div>
+              <h2 style={{ fontSize: '17px', fontWeight: 800, color: '#0f172a', margin: '0 0 14px 0', textAlign: 'center' }}>
+                {forgotStep === 'reset'
+                  ? (isBn ? 'নতুন পাসওয়ার্ড সেট করুন' : 'Set New Password')
+                  : (isBn ? 'পাসওয়ার্ড পুনরুদ্ধার' : 'Password Recovery')}
+              </h2>
+
+              {forgotError && (
+                <div style={{
+                  marginBottom: '14px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  background: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  color: '#b42318',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  textAlign: 'center'
+                }}>
+                  {forgotError}
+                </div>
+              )}
+
+              {forgotSuccess && (
+                <div style={{
+                  marginBottom: '14px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  background: '#ecfdf5',
+                  border: '1px solid #a7f3d0',
+                  color: '#065f46',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  textAlign: 'center'
+                }}>
+                  {forgotSuccess}
+                </div>
+              )}
+
+              {forgotStep === 'email' && (
+                <form onSubmit={handleSendRecoveryOtp}>
+                  <div style={{ marginBottom: '18px' }}>
+                    <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                      {isBn ? 'আপনার Gmail ঠিকানা' : 'Your Gmail Address'}
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="name@gmail.com"
+                      style={{
+                        width: '100%',
+                        padding: '12px 14px',
+                        borderRadius: '10px',
+                        border: '1px solid #cbd5e1',
+                        fontSize: '14.5px',
+                        outline: 'none',
+                        boxSizing: 'border-box'
+                      }}
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={forgotLoading}
+                    style={{
+                      width: '100%',
+                      padding: '13px',
+                      borderRadius: '10px',
+                      background: '#0f172a',
+                      color: '#ffffff',
+                      border: 'none',
+                      fontSize: '14.5px',
+                      fontWeight: 700,
+                      cursor: forgotLoading ? 'not-allowed' : 'pointer',
+                      opacity: forgotLoading ? 0.7 : 1
+                    }}
+                  >
+                    {forgotLoading
+                      ? (isBn ? 'পাঠানো হচ্ছে...' : 'Sending...')
+                      : (isBn ? 'OTP কোড পাঠান' : 'Send Verification Code')}
+                  </button>
+                </form>
+              )}
+
+              {forgotStep === 'verify' && (
+                <div>
+                  {otpSentViaEmail ? (
+                    <form onSubmit={handleVerifyRecoveryOtp}>
+                      <div style={{ marginBottom: '14px' }}>
+                        <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                          {isBn ? '৬ সংখ্যার OTP কোড' : '6-Digit Verification Code'}
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]{6}"
+                          maxLength={6}
+                          required
+                          value={forgotOtp}
+                          onChange={(e) => setForgotOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder="000000"
+                          style={{
+                            width: '100%',
+                            padding: '12px 14px',
+                            borderRadius: '10px',
+                            border: '1px solid #cbd5e1',
+                            fontSize: '20px',
+                            fontWeight: 800,
+                            letterSpacing: '6px',
+                            textAlign: 'center',
+                            outline: 'none',
+                            boxSizing: 'border-box'
+                          }}
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={forgotLoading}
+                        style={{
+                          width: '100%',
+                          padding: '13px',
+                          borderRadius: '10px',
+                          background: '#0f172a',
+                          color: '#ffffff',
+                          border: 'none',
+                          fontSize: '14.5px',
+                          fontWeight: 700,
+                          cursor: forgotLoading ? 'not-allowed' : 'pointer',
+                          marginBottom: '12px'
+                        }}
+                      >
+                        {forgotLoading
+                          ? (isBn ? 'যাচাই হচ্ছে...' : 'Verifying...')
+                          : (isBn ? 'OTP যাচাই করুন' : 'Verify Code')}
+                      </button>
+
+                      <div style={{ textAlign: 'center', marginBottom: '14px' }}>
+                        <button
+                          type="button"
+                          disabled={otpResendTimer > 0 || forgotLoading}
+                          onClick={() => handleSendRecoveryOtp()}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: otpResendTimer > 0 ? '#94a3b8' : '#2563eb',
+                            fontSize: '13px',
+                            fontWeight: 700,
+                            cursor: otpResendTimer > 0 ? 'default' : 'pointer'
+                          }}
+                        >
+                          {otpResendTimer > 0
+                            ? (isBn ? `আবার পাঠান (${otpResendTimer}s)` : `Resend Code (${otpResendTimer}s)`)
+                            : (isBn ? 'আবার OTP পাঠান' : 'Resend Code')}
+                        </button>
+                      </div>
+                    </form>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    disabled={forgotLoading}
+                    onClick={handleVerifyRecoveryWithGoogle}
+                    className="gsi-material-button"
+                    style={{ width: '100%', justifyContent: 'center' }}
+                  >
+                    <div className="gsi-material-button-state"></div>
+                    <div className="gsi-material-button-content-wrapper">
+                      <div className="gsi-material-button-icon">
+                        <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
+                          <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                          <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                          <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                          <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                          <path fill="none" d="M0 0h48v48H0z"></path>
+                        </svg>
+                      </div>
+                      <span className="gsi-material-button-contents">
+                        {isBn ? 'Google দিয়ে Gmail যাচাই করুন' : 'Verify Gmail with Google'}
+                      </span>
+                    </div>
+                  </button>
+                </div>
+              )}
+
+              {forgotStep === 'reset' && (
+                <form onSubmit={handleResetPasswordSubmit}>
+                  <div style={{ marginBottom: '14px' }}>
+                    <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                      {isBn ? 'নতুন পাসওয়ার্ড' : 'New Password'}
+                    </label>
+                    <input
+                      type="password"
+                      minLength={4}
+                      required
+                      value={forgotNewPass}
+                      onChange={(e) => setForgotNewPass(e.target.value)}
+                      placeholder="••••••••"
+                      style={{
+                        width: '100%',
+                        padding: '12px 14px',
+                        borderRadius: '10px',
+                        border: '1px solid #cbd5e1',
+                        fontSize: '14.5px',
+                        outline: 'none',
+                        boxSizing: 'border-box'
+                      }}
+                    />
+                  </div>
+
+                  <div style={{ marginBottom: '18px' }}>
+                    <label style={{ display: 'block', fontSize: '13.5px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                      {isBn ? 'পাসওয়ার্ড নিশ্চিত করুন' : 'Confirm New Password'}
+                    </label>
+                    <input
+                      type="password"
+                      minLength={4}
+                      required
+                      value={forgotConfirmPass}
+                      onChange={(e) => setForgotConfirmPass(e.target.value)}
+                      placeholder="••••••••"
+                      style={{
+                        width: '100%',
+                        padding: '12px 14px',
+                        borderRadius: '10px',
+                        border: '1px solid #cbd5e1',
+                        fontSize: '14.5px',
+                        outline: 'none',
+                        boxSizing: 'border-box'
+                      }}
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={forgotLoading}
+                    style={{
+                      width: '100%',
+                      padding: '13px',
+                      borderRadius: '10px',
+                      background: '#0f172a',
+                      color: '#ffffff',
+                      border: 'none',
+                      fontSize: '14.5px',
+                      fontWeight: 700,
+                      cursor: forgotLoading ? 'not-allowed' : 'pointer'
+                    }}
+                  >
+                    {forgotLoading
+                      ? (isBn ? 'সেভ হচ্ছে...' : 'Saving...')
+                      : (isBn ? 'নতুন পাসওয়ার্ড সেভ করুন' : 'Save New Password')}
+                  </button>
+                </form>
+              )}
+
+              <div style={{ textAlign: 'center', marginTop: '16px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setForgotError(null);
+                    setForgotSuccess(null);
+                  }}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: '#64748b',
+                    fontSize: '13.5px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  ← {isBn ? 'লগইনে ফিরে যান' : 'Back to Sign In'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="layout">
       {/* Toast Notification */}
@@ -1376,9 +2595,9 @@ export default function App() {
       {/* Sidebar Navigation */}
       <aside className="sidebar">
         <div className="logo">
-          <div className="logoMark">SC</div>
+          <div className="logoMark">EM</div>
           <div>
-            <b>StitchCare</b>
+            <b>Embroidery Machine</b>
             <small id="brandSub">{dbState.settings?.name || t('Renewal manager')}</small>
           </div>
         </div>
@@ -1427,26 +2646,34 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Sidebar Sync Status */}
+        {/* Sidebar User & Sync Status */}
         <div className="sidebar-footer">
-          {currentUser ? (
-            <div style={{ color: '#aab4c3', fontSize: '12px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#10b981', fontWeight: 800 }}>
+          <div style={{ color: '#aab4c3', fontSize: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+              <span style={{ fontWeight: 800, color: '#ffffff' }}>{appUser?.name}</span>
+              <button
+                type="button"
+                onClick={handleAppLogout}
+                style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: '12px', fontWeight: 700, padding: 0 }}
+              >
+                Logout
+              </button>
+            </div>
+            <div style={{ color: '#94a3b8', fontSize: '11px', marginBottom: '4px' }}>
+              Role: <span style={{ color: '#38bdf8', fontWeight: 600 }}>{appUser?.role}</span>
+            </div>
+            {currentUser ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#10b981', fontWeight: 700, fontSize: '11px' }}>
                 <span className="sync-dot" />
                 <span>{t('Cloud Synced (Live)')}</span>
               </div>
-              <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: '4px' }}>
-                {currentUser.email}
-              </div>
-            </div>
-          ) : (
-            <div style={{ color: '#aab4c3', fontSize: '12px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#f59e0b', fontWeight: 700 }}>
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#f59e0b', fontWeight: 700, fontSize: '11px' }}>
                 <span className="sync-dot offline" />
                 <span>Local Storage</span>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </aside>
 
@@ -2615,6 +3842,66 @@ export default function App() {
             </div>
           </div>
 
+          {/* User Management Section */}
+          <div className="panel">
+            <div className="panelhead">
+              <div>
+                <h2>{t('User Management')}</h2>
+                <div className="hint">Create users with Name, Email, Password, Role and control page/action permissions.</div>
+              </div>
+              {currentUserPermissions.isOwnerOrAdmin && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    setUserEditId(null);
+                    setUName('');
+                    setUEmail('');
+                    setUPassword('');
+                    setURole('Staff');
+                    setUPermissions(defaultPermissions);
+                    setIsUserModalOpen(true);
+                  }}
+                >
+                  + {t('Add User')}
+                </button>
+              )}
+            </div>
+            <div className="tablewrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t('Name')}</th>
+                    <th>{t('Email')}</th>
+                    <th>{t('Role')}</th>
+                    <th>{t('Action')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(dbState.users || []).length === 0 ? (
+                    <tr><td colSpan={4} className="empty">No users created yet.</td></tr>
+                  ) : (
+                    (dbState.users || []).map(u => (
+                      <tr key={u.id}>
+                        <td>{u.name}</td>
+                        <td>{u.email}</td>
+                        <td><span className="tag ok">{u.role}</span></td>
+                        <td>
+                          {currentUserPermissions.isOwnerOrAdmin && (
+                            <>
+                              <button className="btn ghost sm" onClick={() => handleEditUser(u.id)}>{t('Edit')}</button>{' '}
+                              <button className="btn red sm" onClick={() => handleDeleteUser(u.id)}>{t('Delete')}</button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           {/* Language Selection */}
           <div className="panel">
             <h2>{t('Language / ভাষা')}</h2>
@@ -2639,7 +3926,7 @@ export default function App() {
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginBottom: '16px' }}>
                 <div>
                   <div style={{ fontSize: '15px', fontWeight: 800 }}>
-                    {currentUser ? `Connected: ${currentUser.email}` : 'Not connected to Google'}
+                    {currentUser ? 'Google Account Connected' : 'Not connected to Google'}
                   </div>
                   <div className="hint">
                     {currentUser
@@ -2862,6 +4149,91 @@ export default function App() {
             </div>
           </div>
         </section>
+
+        {/* User Modal */}
+        {isUserModalOpen && (
+          <div className="modalback show" onClick={(e) => { if (e.target === e.currentTarget) setIsUserModalOpen(false); }}>
+            <div className="modal entrymodal" style={{ maxWidth: '600px' }}>
+              <div className="panelhead">
+                <div><h2>{userEditId ? t('Edit User') : t('Add User')}</h2></div>
+                <button type="button" className="btn ghost sm" onClick={() => setIsUserModalOpen(false)}>✕</button>
+              </div>
+              <form onSubmit={handleSaveUser}>
+                <div className="formgrid">
+                  <div className="field">
+                    <label>{t('Name')} *</label>
+                    <input value={uName} onChange={(e) => setUName(e.target.value)} required placeholder="User Full Name" />
+                  </div>
+                  <div className="field">
+                    <label>{t('Email')} (Gmail) *</label>
+                    <input value={uEmail} onChange={(e) => setUEmail(e.target.value)} type="email" required placeholder="user@gmail.com" />
+                  </div>
+                  <div className="field">
+                    <label>{t('Password')} *</label>
+                    <input value={uPassword} onChange={(e) => setUPassword(e.target.value)} type="password" required placeholder="••••••••" />
+                  </div>
+                  <div className="field">
+                    <label>{t('Role')}</label>
+                    <select value={uRole} onChange={(e) => setURole(e.target.value)}>
+                      <option value="Admin">Admin</option>
+                      <option value="Staff">Staff</option>
+                      <option value="Operator">Operator</option>
+                      <option value="Custom">Custom Role</option>
+                    </select>
+                  </div>
+
+                  <div className="field full" style={{ marginTop: '10px' }}>
+                    <label style={{ fontWeight: 800, marginBottom: '8px', display: 'block' }}>Page Access Permissions</label>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
+                      {Object.keys(uPermissions.pages).map(pageKey => (
+                        <label key={pageKey} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '14px', textTransform: 'capitalize' }}>
+                          <input
+                            type="checkbox"
+                            checked={(uPermissions.pages as any)[pageKey]}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setUPermissions(prev => ({
+                                ...prev,
+                                pages: { ...prev.pages, [pageKey]: checked }
+                              }));
+                            }}
+                          />
+                          {pageKey}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="field full" style={{ marginTop: '10px' }}>
+                    <label style={{ fontWeight: 800, marginBottom: '8px', display: 'block' }}>Action Permissions (Add, Edit, Delete, PDF)</label>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px' }}>
+                      {Object.keys(uPermissions.actions).map(actionKey => (
+                        <label key={actionKey} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '14px', textTransform: 'uppercase' }}>
+                          <input
+                            type="checkbox"
+                            checked={(uPermissions.actions as any)[actionKey]}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setUPermissions(prev => ({
+                                ...prev,
+                                actions: { ...prev.actions, [actionKey]: checked }
+                              }));
+                            }}
+                          />
+                          {actionKey}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <div className="rowactions" style={{ marginTop: '20px' }}>
+                  <button className="btn" type="submit">{t('Save User')}</button>
+                  <button className="btn ghost" type="button" onClick={() => setIsUserModalOpen(false)}>{t('Cancel')}</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
 
         {/* 8. GOOGLE DRIVE BACKUPS MODAL */}
         {isDriveModalOpen && (

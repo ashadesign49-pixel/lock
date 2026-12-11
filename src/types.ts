@@ -38,12 +38,41 @@ export interface TrashItem {
   deleted: string;
 }
 
+export interface UserPermissions {
+  pages: {
+    dashboard: boolean;
+    customers: boolean;
+    machines: boolean;
+    entry: boolean;
+    reports: boolean;
+    settings: boolean;
+  };
+  actions: {
+    add: boolean;
+    edit: boolean;
+    delete: boolean;
+    pdf: boolean;
+  };
+}
+
+export interface UserAccount {
+  id: string;
+  name: string;
+  email: string;
+  password?: string;
+  role: 'Admin' | 'Staff' | 'Operator' | string;
+  permissions: UserPermissions;
+  createdAt: string;
+}
+
 export interface Settings {
   name?: string;
   phone?: string;
   address?: string;
   other?: string;
   lang?: 'en' | 'bn';
+  ownerEmail?: string;
+  ownerName?: string;
   adminPassword?: string;
   autoBackupDrive?: boolean;
   lastDriveBackupTime?: string;
@@ -55,6 +84,7 @@ export interface StitchCareDB {
   machines: Machine[];
   entries: Entry[];
   trash: TrashItem[];
+  users: UserAccount[];
   settings: Settings;
   adminPassword?: string;
 }

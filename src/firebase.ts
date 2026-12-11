@@ -115,17 +115,23 @@ export const initAuth = (
   });
 };
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
+export const googleSignIn = async (loginHint?: string): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
+    const authProvider = new GoogleAuthProvider();
+    authProvider.addScope('https://www.googleapis.com/auth/drive.file');
+    authProvider.setCustomParameters({
+      prompt: 'select_account',
+      ...(loginHint ? { login_hint: loginHint } : {})
+    });
     try {
-      const result = await signInWithPopup(auth, provider);
+      const result = await signInWithPopup(auth, authProvider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       cachedAccessToken = credential?.accessToken || (credential as any)?.accessToken || null;
       return { user: result.user, accessToken: cachedAccessToken || '' };
     } catch (popupErr: any) {
       if (popupErr?.code === 'auth/popup-blocked') {
-        await signInWithRedirect(auth, provider);
+        await signInWithRedirect(auth, authProvider);
         return null;
       }
       throw popupErr;

@@ -60,6 +60,21 @@
       },
       "required": ["id", "type", "label", "deleted"]
     },
+    "UserAccount": {
+      "title": "User Account",
+      "description": "User management account with roles and permissions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "email": { "type": "string", "maxLength": 200 },
+        "password": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "maxLength": 50 },
+        "permissions": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "name", "email", "role"]
+    },
     "AppSettings": {
       "title": "App Settings",
       "description": "Company profile, admin settings and preferences",
@@ -70,6 +85,8 @@
         "address": { "type": "string", "maxLength": 500 },
         "other": { "type": "string", "maxLength": 1000 },
         "lang": { "type": "string", "maxLength": 10 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "ownerName": { "type": "string", "maxLength": 200 },
         "adminPassword": { "type": "string", "maxLength": 100 },
         "autoBackupDrive": { "type": "boolean" },
         "lastBackupTime": { "type": "string", "maxLength": 50 }
@@ -92,6 +109,10 @@
     "/trash/{trashId}": {
       "schema": "#/entities/TrashItem",
       "description": "Recycle bin trash items"
+    },
+    "/users/{userId}": {
+      "schema": "#/entities/UserAccount",
+      "description": "User management accounts"
     },
     "/settings/{settingId}": {
       "schema": "#/entities/AppSettings",
