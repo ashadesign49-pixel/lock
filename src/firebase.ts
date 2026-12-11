@@ -5,6 +5,7 @@ import {
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  signInAnonymously,
   signOut,
   onAuthStateChanged,
   getAdditionalUserInfo,
@@ -85,13 +86,33 @@ provider.setCustomParameters({ prompt: 'select_account' });
 
 let cachedAccessToken: string | null = null;
 let isSigningIn = false;
+let anonSignInPromise: Promise<User | null> | null = null;
+
+export const ensureFirebaseSession = async (): Promise<User | null> => {
+  if (auth.currentUser) return auth.currentUser;
+  if (anonSignInPromise) return anonSignInPromise;
+
+  anonSignInPromise = signInAnonymously(auth)
+    .then((cred) => cred.user)
+    .catch((err) => {
+      console.warn('Anonymous Firebase session failed:', err);
+      return null;
+    })
+    .finally(() => {
+      anonSignInPromise = null;
+    });
+
+  return anonSignInPromise;
+};
 
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string | null) => void,
   onAuthFailure?: () => void,
   onAuthError?: (error: any) => void
 ) => {
-  getRedirectResult(auth)
+  let triedAutoAnon = false;
+
+  const redirectReady = getRedirectResult(auth)
     .then((result) => {
       if (result) {
         const credential = GoogleAuthProvider.credentialFromResult(result);
@@ -109,10 +130,20 @@ export const initAuth = (
   return onAuthStateChanged(auth, async (user: User | null) => {
     if (user) {
       if (onAuthSuccess) onAuthSuccess(user, cachedAccessToken);
-    } else {
-      cachedAccessToken = null;
-      if (onAuthFailure) onAuthFailure();
+      return;
     }
+
+    await redirectReady;
+    if (auth.currentUser) return;
+
+    if (!isSigningIn && !triedAutoAnon) {
+      triedAutoAnon = true;
+      const anonUser = await ensureFirebaseSession();
+      if (anonUser) return;
+    }
+
+    cachedAccessToken = null;
+    if (onAuthFailure) onAuthFailure();
   });
 };
 
@@ -121,7 +152,7 @@ export const googleSignIn = async (
 ): Promise<{ user: User; accessToken: string; verifiedEmails: string[] } | null> => {
   try {
     isSigningIn = true;
-    if (loginHint && auth.currentUser) {
+    if (loginHint && auth.currentUser && !auth.currentUser.isAnonymous) {
       try {
         await signOut(auth);
         cachedAccessToken = null;
@@ -187,6 +218,9 @@ export const googleSignIn = async (
     throw error;
   } finally {
     isSigningIn = false;
+    if (!auth.currentUser) {
+      ensureFirebaseSession().catch(() => {});
+    }
   }
 };
 

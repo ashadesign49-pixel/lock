@@ -14,6 +14,7 @@ import {
   db,
   auth,
   initAuth,
+  ensureFirebaseSession,
   googleSignIn,
   logout,
   getAccessToken,
@@ -291,6 +292,9 @@ export default function App() {
 
   // Auth & Cloud State
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const isGoogleConnected = Boolean(currentUser && !currentUser.isAnonymous);
+  const [cloudSettingsChecked, setCloudSettingsChecked] = useState(false);
+  const [loginLoading, setLoginLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isLiveSync, setIsLiveSync] = useState(false);
   const [driveBackups, setDriveBackups] = useState<DriveBackupFile[]>([]);
@@ -409,7 +413,13 @@ export default function App() {
 
   const effectiveOwnerEmail = (dbState.settings?.ownerEmail || 'itawhid27apk@gmail.com').trim().toLowerCase();
   const effectiveOwnerName = (dbState.settings?.ownerName || 'Admin').trim();
-  const isOwnerConfigured = Boolean(dbState.settings?.ownerEmail);
+  const isOwnerConfigured = Boolean(
+    dbState.settings?.ownerEmail ||
+    (dbState.settings?.adminPassword && dbState.settings.adminPassword !== '1234') ||
+    (dbState.adminPassword && dbState.adminPassword !== '1234') ||
+    dbState.customers.length > 0 ||
+    dbState.users.length > 0
+  );
 
   const isOwnerEmail = useCallback((email?: string | null) => {
     if (!email) return false;
@@ -424,40 +434,102 @@ export default function App() {
     return em === 'itawhid27apk@gmail.com' || em === 'selcompany99@gmail.com';
   }, [dbState.settings?.ownerEmail]);
 
-  const handleAppLogin = (e: React.FormEvent) => {
+  const handleAppLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loginLoading) return;
     setLoginError(null);
     const em = loginEmail.trim().toLowerCase();
     const pw = loginPassword.trim();
 
-    const adminPass = dbState.settings?.adminPassword || dbState.adminPassword || '1234';
-
-    if (isOwnerEmail(em) && pw === adminPass) {
-      const ownerSession = {
-        email: em,
-        name: effectiveOwnerName,
-        role: 'Admin',
-        permissions: defaultPermissions
-      };
-      setAppUser(ownerSession);
-      showToast(isBn ? 'লগইন সফল হয়েছে' : 'Successfully logged in');
+    if (!em || !pw) {
+      setLoginError('Invalid Gmail or Password. Please check and try again.');
       return;
     }
 
-    const foundUser = (dbState.users || []).find(u => u.email.toLowerCase() === em && u.password === pw);
-    if (foundUser) {
-      const userSession = {
-        email: foundUser.email,
-        name: foundUser.name,
-        role: foundUser.role,
-        permissions: foundUser.permissions || defaultPermissions
-      };
-      setAppUser(userSession);
-      showToast(`Welcome back, ${foundUser.name}!`);
-      return;
-    }
+    setLoginLoading(true);
+    try {
+      let latestSettings = dbState.settings;
+      let latestAdminPassword = dbState.settings?.adminPassword || dbState.adminPassword || '1234';
+      let latestUsers = dbState.users || [];
 
-    setLoginError('Invalid Gmail or Password. Please check and try again.');
+      const sessionUser = auth.currentUser || (await ensureFirebaseSession());
+      if (sessionUser) {
+        try {
+          const [settingsSnap, usersSnap] = await Promise.all([
+            getDoc(doc(db, 'settings', 'config')),
+            getDocs(collection(db, 'users')),
+          ]);
+
+          if (settingsSnap.exists()) {
+            const sData = settingsSnap.data() as Settings;
+            latestSettings = { ...latestSettings, ...sData };
+            if (sData.adminPassword) {
+              latestAdminPassword = sData.adminPassword;
+            }
+          }
+
+          const cloudUsers: UserAccount[] = [];
+          usersSnap.forEach(d => cloudUsers.push(d.data() as UserAccount));
+          latestUsers = cloudUsers;
+
+          setDbState(prev => ({
+            ...prev,
+            settings: { ...prev.settings, ...latestSettings },
+            adminPassword: latestAdminPassword,
+            users: cloudUsers,
+          }));
+          setCloudSettingsChecked(true);
+        } catch (cloudErr) {
+          console.warn('Cloud credential fetch during login failed, using local state:', cloudErr);
+        }
+      }
+
+      const configuredOwner = (latestSettings?.ownerEmail || '').trim().toLowerCase();
+      const matchesOwnerEmail = configuredOwner
+        ? (configuredOwner === 'itawhid27apk@gmail.com' || configuredOwner === 'selcompany99@gmail.com'
+            ? em === 'itawhid27apk@gmail.com' || em === 'selcompany99@gmail.com'
+            : em === configuredOwner)
+        : em === 'itawhid27apk@gmail.com' || em === 'selcompany99@gmail.com';
+
+      if (matchesOwnerEmail && pw === latestAdminPassword) {
+        const ownerSession = {
+          email: em,
+          name: (latestSettings?.ownerName || 'Admin').trim(),
+          role: 'Admin',
+          permissions: defaultPermissions
+        };
+        setAppUser(ownerSession);
+        showToast(isBn ? 'লগইন সফল হয়েছে' : 'Successfully logged in');
+        return;
+      }
+
+      const foundUser = latestUsers.find(
+        u => (u.email || '').trim().toLowerCase() === em && u.password === pw
+      );
+      if (foundUser) {
+        const userSession = {
+          email: foundUser.email,
+          name: foundUser.name,
+          role: foundUser.role,
+          permissions: foundUser.permissions || defaultPermissions
+        };
+        setAppUser(userSession);
+        showToast(`Welcome back, ${foundUser.name}!`);
+        return;
+      }
+
+      if (!sessionUser) {
+        setLoginError(
+          isBn
+            ? 'ক্লাউড সার্ভারের সাথে সংযোগ করা যায়নি। ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+            : 'Could not connect to cloud sync. Please check your internet connection and try again.'
+        );
+      } else {
+        setLoginError('Invalid Gmail or Password. Please check and try again.');
+      }
+    } finally {
+      setLoginLoading(false);
+    }
   };
 
   const handleAppLogout = () => {
@@ -553,7 +625,8 @@ export default function App() {
         },
       }));
 
-      if (auth.currentUser || currentUser) {
+      const sessionUser = auth.currentUser || currentUser || (await ensureFirebaseSession());
+      if (sessionUser) {
         await setDoc(
           doc(db, 'settings', 'config'),
           { ownerName: name, ownerEmail: em, adminPassword: pw },
@@ -605,8 +678,36 @@ export default function App() {
       return;
     }
 
-    const isOwner = isOwnerEmail(em);
-    const matchedUser = (dbState.users || []).find(u => u.email.toLowerCase() === em);
+    let isOwner = isOwnerEmail(em);
+    let matchedUser = (dbState.users || []).find(u => u.email.toLowerCase() === em);
+
+    if (!isOwner && !matchedUser) {
+      const sessionUser = auth.currentUser || (await ensureFirebaseSession());
+      if (sessionUser) {
+        try {
+          const [settingsSnap, usersSnap] = await Promise.all([
+            getDoc(doc(db, 'settings', 'config')),
+            getDocs(collection(db, 'users')),
+          ]);
+          const sData = settingsSnap.exists() ? (settingsSnap.data() as Settings) : undefined;
+          const cloudUsers: UserAccount[] = [];
+          usersSnap.forEach(d => cloudUsers.push(d.data() as UserAccount));
+          const configuredOwner = (sData?.ownerEmail || '').trim().toLowerCase();
+          isOwner = configuredOwner
+            ? (configuredOwner === 'itawhid27apk@gmail.com' || configuredOwner === 'selcompany99@gmail.com'
+                ? em === 'itawhid27apk@gmail.com' || em === 'selcompany99@gmail.com'
+                : em === configuredOwner)
+            : em === 'itawhid27apk@gmail.com' || em === 'selcompany99@gmail.com';
+          matchedUser = cloudUsers.find(u => (u.email || '').trim().toLowerCase() === em);
+          setDbState(prev => ({
+            ...prev,
+            settings: sData ? { ...prev.settings, ...sData } : prev.settings,
+            adminPassword: sData?.adminPassword || prev.adminPassword,
+            users: cloudUsers,
+          }));
+        } catch {}
+      }
+    }
 
     if (!isOwner && !matchedUser && (currentUser || (dbState.users || []).length > 0)) {
       setForgotError(isBn ? 'এই জিমেইল দিয়ে কোনো অ্যাকাউন্ট পাওয়া যায়নি।' : 'No account found with this Gmail address.');
@@ -822,13 +923,14 @@ export default function App() {
 
     try {
       setForgotLoading(true);
+      const sessionUser = auth.currentUser || currentUser || (await ensureFirebaseSession());
       if (isOwnerEmail(em)) {
         setDbState(prev => ({
           ...prev,
           adminPassword: forgotNewPass,
           settings: { ...prev.settings, adminPassword: forgotNewPass },
         }));
-        if (auth.currentUser || currentUser) {
+        if (sessionUser) {
           await setDoc(doc(db, 'settings', 'config'), { adminPassword: forgotNewPass }, { merge: true });
         }
       } else {
@@ -841,7 +943,7 @@ export default function App() {
           ...prev,
           users: prev.users.map(u => (u.id === targetUser.id ? { ...u, password: forgotNewPass } : u)),
         }));
-        if (auth.currentUser || currentUser) {
+        if (sessionUser) {
           await setDoc(doc(db, 'users', targetUser.id), { password: forgotNewPass }, { merge: true });
         }
       }
@@ -1044,6 +1146,7 @@ export default function App() {
       () => {
         setCurrentUser(null);
         setIsLiveSync(false);
+        setCloudSettingsChecked(true);
       },
       (err) => {
         const msg = formatAuthError(err);
@@ -1093,7 +1196,10 @@ export default function App() {
           await batch.commit();
         } else {
           const settingsSnap = await getDoc(doc(db, 'settings', 'config'));
-          if (!settingsSnap.exists() && (dbState.settings?.ownerEmail || dbState.adminPassword)) {
+          if (
+            !settingsSnap.exists() &&
+            (dbState.settings?.ownerEmail || (dbState.adminPassword && dbState.adminPassword !== '1234'))
+          ) {
             await setDoc(doc(db, 'settings', 'config'), {
               ...dbState.settings,
               adminPassword: dbState.settings?.adminPassword || dbState.adminPassword || '1234',
@@ -1143,6 +1249,7 @@ export default function App() {
 
     // Listen to settings
     const unsubSettings = onSnapshot(doc(db, 'settings', 'config'), (snap) => {
+      setCloudSettingsChecked(true);
       if (snap.exists()) {
         const data = snap.data();
         setDbState(prev => ({
@@ -1154,7 +1261,10 @@ export default function App() {
           adminPassword: data.adminPassword || prev.adminPassword || '1234',
         }));
       }
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'settings/config'));
+    }, (err) => {
+      setCloudSettingsChecked(true);
+      handleFirestoreError(err, OperationType.GET, 'settings/config');
+    });
 
     return () => {
       unsubCust();
@@ -1168,7 +1278,7 @@ export default function App() {
 
   // Automatic Google Drive backup trigger (debounced by 30 seconds upon database change)
   useEffect(() => {
-    if (!currentUser || !dbState.settings?.autoBackupDrive) return;
+    if (!isGoogleConnected || !dbState.settings?.autoBackupDrive) return;
 
     if (autoBackupTimerRef.current) {
       clearTimeout(autoBackupTimerRef.current);
@@ -1198,7 +1308,7 @@ export default function App() {
         clearTimeout(autoBackupTimerRef.current);
       }
     };
-  }, [dbState.customers, dbState.machines, dbState.entries, currentUser, dbState.settings?.autoBackupDrive]);
+  }, [dbState.customers, dbState.machines, dbState.entries, isGoogleConnected, dbState.settings?.autoBackupDrive]);
 
   // Helpers to get Customer / Machine / Current Entry
   const getCustomer = useCallback((id: string) => dbState.customers.find(c => c.id === id), [dbState.customers]);
@@ -1262,9 +1372,14 @@ export default function App() {
   const handleGoogleSignOut = async () => {
     if (!currentUserPermissions.isOwnerOrAdmin) return;
     await logout();
-    setCurrentUser(null);
-    setIsLiveSync(false);
-    showToast('Signed out. Local storage mode active.');
+    const anonUser = await ensureFirebaseSession();
+    setCurrentUser(anonUser);
+    setIsLiveSync(Boolean(anonUser));
+    showToast(
+      anonUser
+        ? 'Disconnected from Google Drive. Live cloud sync remains active.'
+        : 'Signed out. Local storage mode active.'
+    );
   };
 
   // Manual Backup to Google Drive
@@ -2256,6 +2371,7 @@ export default function App() {
 
                 <button
                   type="submit"
+                  disabled={loginLoading}
                   style={{
                     width: '100%',
                     padding: '13px',
@@ -2265,15 +2381,18 @@ export default function App() {
                     border: 'none',
                     fontSize: '15px',
                     fontWeight: 700,
-                    cursor: 'pointer',
+                    cursor: loginLoading ? 'not-allowed' : 'pointer',
+                    opacity: loginLoading ? 0.75 : 1,
                     boxShadow: '0 4px 6px -1px rgba(15, 23, 42, 0.2)'
                   }}
                 >
-                  {isBn ? 'সাইন ইন' : 'Sign In'}
+                  {loginLoading
+                    ? (isBn ? 'সাইন ইন হচ্ছে...' : 'Signing in...')
+                    : (isBn ? 'সাইন ইন' : 'Sign In')}
                 </button>
               </form>
 
-              {!isOwnerConfigured && (
+              {!isOwnerConfigured && cloudSettingsChecked && (
                 <div style={{ marginTop: '16px', textAlign: 'center' }}>
                   <button
                     type="button"
@@ -4015,15 +4134,15 @@ export default function App() {
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginBottom: '16px' }}>
                   <div>
                     <div style={{ fontSize: '15px', fontWeight: 800 }}>
-                      {currentUser ? 'Google Account Connected' : 'Not connected to Google'}
+                      {isGoogleConnected ? 'Google Account Connected' : 'Not connected to Google'}
                     </div>
                     <div className="hint">
-                      {currentUser
+                      {isGoogleConnected
                         ? 'Live real-time sync with Firebase and automatic backup to Google Drive is active.'
-                        : 'Sign in to sync your data live across devices and enable automatic Google Drive backups.'}
+                        : 'Sign in to enable automatic Google Drive backups and restore.'}
                     </div>
                   </div>
-                  {currentUser ? (
+                  {isGoogleConnected ? (
                     <button className="btn ghost sm" onClick={handleGoogleSignOut}>
                       {t('Sign Out')}
                     </button>
@@ -4045,7 +4164,7 @@ export default function App() {
                     </button>
                   )}
                 </div>
-                {authError && !currentUser && (
+                {authError && !isGoogleConnected && (
                   <div style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '10px', background: '#fef2f2', border: '1px solid #fecaca', color: '#b42318', fontSize: '13.5px' }}>
                     {authError}
                   </div>
