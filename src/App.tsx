@@ -252,7 +252,9 @@ const BN: Record<string, string> = {
   "User saved successfully": "ইউজার সফলভাবে সেভ হয়েছে",
   "User deleted": "ইউজার মুছে ফেলা হয়েছে",
   "Enter the admin password to edit this user.": "এই ইউজার এডিট করতে অ্যাডমিন পাসওয়ার্ড দিন।",
-  "Enter the admin password to delete this user.": "এই ইউজার মুছতে অ্যাডমিন পাসওয়ার্ড দিন।"
+  "Enter the admin password to delete this user.": "এই ইউজার মুছতে অ্যাডমিন পাসওয়ার্ড দিন।",
+  "You do not have permission for this action": "এই কাজটি করার অনুমতি আপনার নেই।",
+  "No page access assigned": "আপনার অ্যাকাউন্টে কোনো পেজ ব্যবহারের অনুমতি দেওয়া হয়নি।"
 };
 
 const BN_PATTERNS: [string, string, number][] = [
@@ -865,27 +867,116 @@ export default function App() {
     }
   };
 
+  const normalizePermissions = useCallback((perms?: Partial<UserPermissions> | null): UserPermissions => ({
+    pages: {
+      dashboard: perms?.pages?.dashboard ?? true,
+      entry: perms?.pages?.entry ?? true,
+      customers: perms?.pages?.customers ?? true,
+      machines: perms?.pages?.machines ?? true,
+      reports: perms?.pages?.reports ?? true,
+      settings: perms?.pages?.settings ?? true,
+    },
+    actions: {
+      add: perms?.actions?.add ?? true,
+      edit: perms?.actions?.edit ?? true,
+      delete: perms?.actions?.delete ?? true,
+      pdf: perms?.actions?.pdf ?? true,
+    },
+  }), []);
+
+  const liveLoggedUser = useMemo(() => {
+    if (!appUser) return undefined;
+    const em = appUser.email.trim().toLowerCase();
+    return (dbState.users || []).find(u => u.email.trim().toLowerCase() === em);
+  }, [appUser, dbState.users]);
+
   const currentUserPermissions = useMemo(() => {
     if (!appUser) {
       return {
         isOwnerOrAdmin: false,
         pages: defaultPermissions.pages,
-        actions: defaultPermissions.actions
+        actions: defaultPermissions.actions,
+        canAdd: false,
+        canEdit: false,
+        canDelete: false,
+        canPdf: false,
       };
     }
-    if (isOwnerEmail(appUser.email) || appUser.role === 'Admin') {
+    const effectiveRole = liveLoggedUser?.role || appUser.role;
+    const isOwnerOrAdmin = isOwnerEmail(appUser.email) || effectiveRole === 'Admin';
+    const normalized = normalizePermissions(liveLoggedUser?.permissions || appUser.permissions);
+    if (isOwnerOrAdmin) {
       return {
         isOwnerOrAdmin: true,
-        pages: appUser.permissions?.pages || defaultPermissions.pages,
-        actions: appUser.permissions?.actions || defaultPermissions.actions
+        pages: defaultPermissions.pages,
+        actions: defaultPermissions.actions,
+        canAdd: true,
+        canEdit: true,
+        canDelete: true,
+        canPdf: true,
       };
     }
     return {
       isOwnerOrAdmin: false,
-      pages: appUser.permissions?.pages || defaultPermissions.pages,
-      actions: appUser.permissions?.actions || defaultPermissions.actions
+      pages: normalized.pages,
+      actions: normalized.actions,
+      canAdd: normalized.actions.add,
+      canEdit: normalized.actions.edit,
+      canDelete: normalized.actions.delete,
+      canPdf: normalized.actions.pdf,
     };
-  }, [appUser, isOwnerEmail]);
+  }, [appUser, liveLoggedUser, isOwnerEmail, normalizePermissions]);
+
+  const canAccessPage = useCallback((page: 'dashboard' | 'customers' | 'machines' | 'entry' | 'reports' | 'settings' | 'recycle') => {
+    if (!appUser) return false;
+    if (currentUserPermissions.isOwnerOrAdmin) return true;
+    if (page === 'recycle') return currentUserPermissions.pages.settings;
+    return currentUserPermissions.pages[page];
+  }, [appUser, currentUserPermissions]);
+
+  const hasAnyPageAccess = useMemo(() => {
+    if (!appUser) return false;
+    if (currentUserPermissions.isOwnerOrAdmin) return true;
+    return Object.values(currentUserPermissions.pages).some(Boolean);
+  }, [appUser, currentUserPermissions]);
+
+  useEffect(() => {
+    if (!appUser || !liveLoggedUser) return;
+    const nextPerms = normalizePermissions(liveLoggedUser.permissions);
+    const sameRole = appUser.role === liveLoggedUser.role;
+    const sameName = appUser.name === liveLoggedUser.name;
+    const samePerms = JSON.stringify(appUser.permissions) === JSON.stringify(nextPerms);
+    if (!sameRole || !sameName || !samePerms) {
+      setAppUser(prev =>
+        prev
+          ? {
+              ...prev,
+              name: liveLoggedUser.name,
+              role: liveLoggedUser.role,
+              permissions: nextPerms,
+            }
+          : prev
+      );
+    }
+  }, [appUser, liveLoggedUser, normalizePermissions]);
+
+  useEffect(() => {
+    if (!appUser) return;
+    if (!canAccessPage(activePage)) {
+      const order: ('dashboard' | 'entry' | 'customers' | 'machines' | 'reports' | 'settings')[] = [
+        'dashboard',
+        'entry',
+        'customers',
+        'machines',
+        'reports',
+        'settings',
+      ];
+      const fallback = order.find(p => currentUserPermissions.pages[p]);
+      if (fallback && fallback !== activePage) {
+        setActivePage(fallback);
+      }
+    }
+  }, [appUser, activePage, canAccessPage, currentUserPermissions.pages]);
 
   // Settings Forms
   const [sName, setSName] = useState(dbState.settings?.name || '');
@@ -1279,6 +1370,11 @@ export default function App() {
 
   // Local JSON Restore
   const handleRestoreLocalFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!currentUserPermissions.isOwnerOrAdmin && !(currentUserPermissions.canAdd && currentUserPermissions.canEdit)) {
+      showToast('You do not have permission for this action');
+      e.target.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
@@ -1322,6 +1418,10 @@ export default function App() {
   // User Management Actions
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!currentUserPermissions.isOwnerOrAdmin) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     const id = userEditId || uid();
     const newUser: UserAccount = {
       id,
@@ -1329,7 +1429,7 @@ export default function App() {
       email: uEmail.trim(),
       password: uPassword.trim(),
       role: uRole,
-      permissions: uPermissions,
+      permissions: uRole === 'Admin' ? defaultPermissions : normalizePermissions(uPermissions),
       createdAt: new Date().toISOString(),
     };
 
@@ -1362,6 +1462,10 @@ export default function App() {
   };
 
   const handleEditUser = (id: string) => {
+    if (!currentUserPermissions.isOwnerOrAdmin) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to edit this user.', () => {
       const u = dbState.users.find(x => x.id === id);
       if (!u) return;
@@ -1370,12 +1474,16 @@ export default function App() {
       setUEmail(u.email);
       setUPassword(u.password || '');
       setURole(u.role);
-      setUPermissions(u.permissions || defaultPermissions);
+      setUPermissions(normalizePermissions(u.permissions));
       setIsUserModalOpen(true);
     });
   };
 
   const handleDeleteUser = (id: string) => {
+    if (!currentUserPermissions.isOwnerOrAdmin) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to delete this user.', async () => {
       setDbState(prev => ({
         ...prev,
@@ -1396,6 +1504,10 @@ export default function App() {
   // Customer Actions
   const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (customerEditId ? !currentUserPermissions.canEdit : !currentUserPermissions.canAdd) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     const id = customerEditId || uid();
     const newCust: Customer = {
       id,
@@ -1434,6 +1546,10 @@ export default function App() {
   };
 
   const handleEditCustomer = (id: string) => {
+    if (!currentUserPermissions.canEdit) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to edit this customer.', () => {
       const c = getCustomer(id);
       if (!c) return;
@@ -1447,6 +1563,10 @@ export default function App() {
   };
 
   const handleDeleteCustomer = (id: string) => {
+    if (!currentUserPermissions.canDelete) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to delete this customer and their machines.', async () => {
       const c = getCustomer(id);
       if (!c) return;
@@ -1508,6 +1628,10 @@ export default function App() {
   // Machine Actions
   const handleSaveMachine = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (machineEditId ? !currentUserPermissions.canEdit : !currentUserPermissions.canAdd) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     if (!mCustomerId) {
       showToast('Select customer');
       return;
@@ -1551,6 +1675,10 @@ export default function App() {
   };
 
   const handleEditMachine = (id: string) => {
+    if (!currentUserPermissions.canEdit) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to edit this machine.', () => {
       const m = getMachine(id);
       if (!m) return;
@@ -1565,6 +1693,10 @@ export default function App() {
   };
 
   const handleDeleteMachine = (id: string) => {
+    if (!currentUserPermissions.canDelete) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to delete this machine.', async () => {
       const m = getMachine(id);
       if (!m) return;
@@ -1612,6 +1744,10 @@ export default function App() {
   // Renewal Entry Actions
   const handleSaveEntry = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (entryEditId ? !currentUserPermissions.canEdit : !currentUserPermissions.canAdd) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     const m = getMachine(eMachineId);
     const c = m && getCustomer(m.customerId);
     if (!m || !c) {
@@ -1679,6 +1815,10 @@ export default function App() {
   };
 
   const handleEditEntry = (id: string) => {
+    if (!currentUserPermissions.canEdit) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to edit this renewal entry.', () => {
       const en = dbState.entries.find(x => x.id === id);
       if (!en) return;
@@ -1695,6 +1835,10 @@ export default function App() {
   };
 
   const handleDeleteEntry = (id: string) => {
+    if (!currentUserPermissions.canDelete) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to delete this renewal entry.', async () => {
       const en = dbState.entries.find(x => x.id === id);
       if (!en) return;
@@ -1730,6 +1874,10 @@ export default function App() {
 
   // Trash & Recycle Bin Actions
   const handleRestoreTrash = async (id: string) => {
+    if (!currentUserPermissions.canAdd && !currentUserPermissions.canEdit) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     const item = dbState.trash.find(x => x.id === id);
     if (!item) return;
 
@@ -1764,6 +1912,10 @@ export default function App() {
   };
 
   const handlePermanentDelete = (id: string) => {
+    if (!currentUserPermissions.canDelete) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     requestAdmin('Enter the admin password to delete permanently.', async () => {
       setDbState(prev => ({
         ...prev,
@@ -1889,6 +2041,10 @@ export default function App() {
   };
 
   const openPrintWindow = (title: string, contentHtml: string) => {
+    if (!currentUserPermissions.canPdf) {
+      showToast('You do not have permission for this action');
+      return;
+    }
     setPrintData({
       isOpen: true,
       title: t(title),
@@ -2642,85 +2798,121 @@ export default function App() {
           </div>
         </div>
         <nav className="nav">
-          <button
-            className={activePage === 'dashboard' ? 'active' : ''}
-            onClick={() => { setActivePage('dashboard'); window.scrollTo(0, 0); }}
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v7H4zM13 4h7v4h-7zM13 11h7v9h-7zM4 14h7v6H4z"/></svg>
-            <span className="navtxt">{t('Dashboard')}</span>
-          </button>
-          <button
-            className={activePage === 'entry' ? 'active' : ''}
-            onClick={() => { setActivePage('entry'); window.scrollTo(0, 0); }}
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-            <span className="navtxt">{t('Entry')}</span>
-          </button>
-          <button
-            className={activePage === 'customers' ? 'active' : ''}
-            onClick={() => { setActivePage('customers'); window.scrollTo(0, 0); }}
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c1-4 4-6 8-6s7 2 8 6"/></svg>
-            <span className="navtxt">{t('Customers')}</span>
-          </button>
-          <button
-            className={activePage === 'machines' ? 'active' : ''}
-            onClick={() => { setActivePage('machines'); window.scrollTo(0, 0); }}
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h4M7 14h10"/></svg>
-            <span className="navtxt">{t('Machines')}</span>
-          </button>
-          <button
-            className={activePage === 'reports' ? 'active' : ''}
-            onClick={() => { setActivePage('reports'); window.scrollTo(0, 0); }}
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
-            <span className="navtxt">{t('PDF & Reports')}</span>
-          </button>
-          <button
-            className={activePage === 'settings' ? 'active' : ''}
-            onClick={() => { setActivePage('settings'); window.scrollTo(0, 0); }}
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
-            <span className="navtxt">{t('Settings')}</span>
-          </button>
+          {canAccessPage('dashboard') && (
+            <button
+              className={activePage === 'dashboard' ? 'active' : ''}
+              onClick={() => { setActivePage('dashboard'); window.scrollTo(0, 0); }}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v7H4zM13 4h7v4h-7zM13 11h7v9h-7zM4 14h7v6H4z"/></svg>
+              <span className="navtxt">{t('Dashboard')}</span>
+            </button>
+          )}
+          {canAccessPage('entry') && (
+            <button
+              className={activePage === 'entry' ? 'active' : ''}
+              onClick={() => { setActivePage('entry'); window.scrollTo(0, 0); }}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span className="navtxt">{t('Entry')}</span>
+            </button>
+          )}
+          {canAccessPage('customers') && (
+            <button
+              className={activePage === 'customers' ? 'active' : ''}
+              onClick={() => { setActivePage('customers'); window.scrollTo(0, 0); }}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c1-4 4-6 8-6s7 2 8 6"/></svg>
+              <span className="navtxt">{t('Customers')}</span>
+            </button>
+          )}
+          {canAccessPage('machines') && (
+            <button
+              className={activePage === 'machines' ? 'active' : ''}
+              onClick={() => { setActivePage('machines'); window.scrollTo(0, 0); }}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h4M7 14h10"/></svg>
+              <span className="navtxt">{t('Machines')}</span>
+            </button>
+          )}
+          {canAccessPage('reports') && (
+            <button
+              className={activePage === 'reports' ? 'active' : ''}
+              onClick={() => { setActivePage('reports'); window.scrollTo(0, 0); }}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+              <span className="navtxt">{t('PDF & Reports')}</span>
+            </button>
+          )}
+          {canAccessPage('settings') && (
+            <button
+              className={activePage === 'settings' ? 'active' : ''}
+              onClick={() => { setActivePage('settings'); window.scrollTo(0, 0); }}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+              <span className="navtxt">{t('Settings')}</span>
+            </button>
+          )}
         </nav>
 
         {/* Sidebar User & Sync Status */}
         <div className="sidebar-footer">
           <div style={{ color: '#aab4c3', fontSize: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontWeight: 800, color: '#ffffff' }}>{appUser?.name}</span>
+            <div className="sidebar-logout-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+              <span className="sidebar-user-name" style={{ fontWeight: 800, color: '#ffffff' }}>{appUser?.name}</span>
               <button
                 type="button"
+                className="sidebar-logout-btn"
                 onClick={handleAppLogout}
-                style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: '12px', fontWeight: 700, padding: 0 }}
+                style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: '10.5px', fontWeight: 700, padding: 0 }}
               >
                 Logout
               </button>
             </div>
-            <div style={{ color: '#94a3b8', fontSize: '11px', marginBottom: '4px' }}>
-              Role: <span style={{ color: '#38bdf8', fontWeight: 600 }}>{appUser?.role}</span>
+            <div className="sidebar-user-meta">
+              <div style={{ color: '#94a3b8', fontSize: '11px', marginBottom: '4px' }}>
+                Role: <span style={{ color: '#38bdf8', fontWeight: 600 }}>{appUser?.role}</span>
+              </div>
+              {currentUser ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#10b981', fontWeight: 700, fontSize: '11px' }}>
+                  <span className="sync-dot" />
+                  <span>{t('Cloud Synced (Live)')}</span>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#f59e0b', fontWeight: 700, fontSize: '11px' }}>
+                  <span className="sync-dot offline" />
+                  <span>Local Storage</span>
+                </div>
+              )}
             </div>
-            {currentUser ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#10b981', fontWeight: 700, fontSize: '11px' }}>
-                <span className="sync-dot" />
-                <span>{t('Cloud Synced (Live)')}</span>
-              </div>
-            ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#f59e0b', fontWeight: 700, fontSize: '11px' }}>
-                <span className="sync-dot offline" />
-                <span>Local Storage</span>
-              </div>
-            )}
           </div>
         </div>
       </aside>
 
       {/* Main Content Area */}
       <main>
+        <div className="mobile-logout-bar no-print">
+          <button
+            type="button"
+            className="mobile-logout-btn"
+            onClick={handleAppLogout}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+            <span>Logout</span>
+          </button>
+        </div>
+
+        {!hasAnyPageAccess && (
+          <div className="panel" style={{ textAlign: 'center', padding: '40px 24px' }}>
+            <h2>{t('No page access assigned')}</h2>
+          </div>
+        )}
 
         {/* 1. DASHBOARD PAGE */}
+        {canAccessPage('dashboard') && (
         <section className={`page ${activePage === 'dashboard' ? 'active' : ''}`} id="dashboard">
           {dueSoonEntries.length > 0 && (
             <div className="dashtop">
@@ -2748,19 +2940,27 @@ export default function App() {
                         <span>{t('Expires')}:</span> <b>{x.e.expiry}</b>
                       </div>
                       <div className="aact">
-                        <button
-                          type="button"
-                          className="arenew"
-                          onClick={() => {
-                            setECustomerId(x.c.id);
-                            setEMachineId(x.m.id);
-                            setIsEntryModalOpen(true);
-                            setActivePage('entry');
-                          }}
-                        >
-                          <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
-                          <span>{t('Renew')}</span>
-                        </button>
+                        {currentUserPermissions.canAdd && (
+                          <button
+                            type="button"
+                            className="arenew"
+                            onClick={() => {
+                              setEntryEditId(null);
+                              setECustomerId(x.c.id);
+                              setEMachineId(x.m.id);
+                              setEPassword('');
+                              setEDays(30);
+                              setEDate(isoToday());
+                              setEExpiry(addDays(isoToday(), 30));
+                              setENote('');
+                              setIsEntryModalOpen(true);
+                              if (canAccessPage('entry')) setActivePage('entry');
+                            }}
+                          >
+                            <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
+                            <span>{t('Renew')}</span>
+                          </button>
+                        )}
                         <a
                           className="awa"
                           target="_blank"
@@ -2834,15 +3034,17 @@ export default function App() {
           <div className="panel">
             <div className="panelhead">
               <div><h2>{t('Recent renewals')}</h2></div>
-              <button
-                className="btn sm"
-                onClick={() => {
-                  setEntryEditId(null);
-                  setIsEntryModalOpen(true);
-                }}
-              >
-                {t('New entry')}
-              </button>
+              {currentUserPermissions.canAdd && (
+                <button
+                  className="btn sm"
+                  onClick={() => {
+                    setEntryEditId(null);
+                    setIsEntryModalOpen(true);
+                  }}
+                >
+                  {t('New entry')}
+                </button>
+              )}
             </div>
             <div className="tablewrap">
               <table>
@@ -2854,12 +3056,12 @@ export default function App() {
                     <th>{t('Term')}</th>
                     <th>{t('Expiry date')}</th>
                     <th>{t('Status')}</th>
-                    <th>PDF</th>
+                    {currentUserPermissions.canPdf && <th>PDF</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {recentRenewals.length === 0 ? (
-                    <tr><td colSpan={7} className="empty">{t('No renewals recorded yet.')}</td></tr>
+                    <tr><td colSpan={currentUserPermissions.canPdf ? 7 : 6} className="empty">{t('No renewals recorded yet.')}</td></tr>
                   ) : (
                     recentRenewals.map(en => {
                       const c = getCustomer(en.customerId);
@@ -2868,20 +3070,30 @@ export default function App() {
                       const statusTag = n < 0 ? (
                         <span className="tag bad">{t('Expired')}</span>
                       ) : n <= 7 ? (
-                        <button
-                          type="button"
-                          className="renew-tag green-renew-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setECustomerId(en.customerId);
-                            setEMachineId(en.machineId);
-                            setIsEntryModalOpen(true);
-                            setActivePage('entry');
-                          }}
-                        >
-                          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
-                          <span>{t('Renew')}</span>
-                        </button>
+                        currentUserPermissions.canAdd ? (
+                          <button
+                            type="button"
+                            className="renew-tag green-renew-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEntryEditId(null);
+                              setECustomerId(en.customerId);
+                              setEMachineId(en.machineId);
+                              setEPassword('');
+                              setEDays(30);
+                              setEDate(isoToday());
+                              setEExpiry(addDays(isoToday(), 30));
+                              setENote('');
+                              setIsEntryModalOpen(true);
+                              if (canAccessPage('entry')) setActivePage('entry');
+                            }}
+                          >
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
+                            <span>{t('Renew')}</span>
+                          </button>
+                        ) : (
+                          <span className="renew-tag">{t('Due soon')}</span>
+                        )
                       ) : (
                         <span className="tag ok">{t('Active')}</span>
                       );
@@ -2889,12 +3101,19 @@ export default function App() {
                       return (
                         <tr
                           key={en.id}
-                          style={{ cursor: 'pointer' }}
+                          style={{ cursor: currentUserPermissions.canAdd ? 'pointer' : 'default' }}
                           onClick={() => {
+                            if (!currentUserPermissions.canAdd) return;
+                            setEntryEditId(null);
                             setECustomerId(en.customerId);
                             setEMachineId(en.machineId);
+                            setEPassword('');
+                            setEDays(30);
+                            setEDate(isoToday());
+                            setEExpiry(addDays(isoToday(), 30));
+                            setENote('');
                             setIsEntryModalOpen(true);
-                            setActivePage('entry');
+                            if (canAccessPage('entry')) setActivePage('entry');
                           }}
                         >
                           <td>{c?.name || '—'}</td>
@@ -2903,19 +3122,21 @@ export default function App() {
                           <td>{isBn ? bnd(en.days) : en.days} {t('Days')}</td>
                           <td>{en.expiry}</td>
                           <td>{statusTag}</td>
-                          <td>
-                            <button
-                              className="btn ghost sm"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (m && c) {
-                                  openPrintWindow('Machine Renewal Report', renderReportTableHtml([{ m, c, e: en }]));
-                                }
-                              }}
-                            >
-                              PDF
-                            </button>
-                          </td>
+                          {currentUserPermissions.canPdf && (
+                            <td>
+                              <button
+                                className="btn ghost sm"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (m && c) {
+                                    openPrintWindow('Machine Renewal Report', renderReportTableHtml([{ m, c, e: en }]));
+                                  }
+                                }}
+                              >
+                                PDF
+                              </button>
+                            </td>
+                          )}
                         </tr>
                       );
                     })
@@ -2925,72 +3146,29 @@ export default function App() {
             </div>
           </div>
         </section>
+        )}
 
         {/* 2. CUSTOMERS PAGE */}
+        {canAccessPage('customers') && (
         <section className={`page ${activePage === 'customers' ? 'active' : ''}`} id="customers">
-          <div className="panel addcust-trigger">
-            <button
-              type="button"
-              className="addcust-btn"
-              onClick={() => {
-                setCustomerEditId(null);
-                setCName('');
-                setCCompany('');
-                setCPhone('');
-                setCAddress('');
-                setIsCustomerModalOpen(true);
-              }}
-              aria-label="Add customer"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M2 20c1-4 4-6 8-6s7 2 8 6"/><path d="M19 8v6M16 11h6"/></svg>
-              <span>{t('Add customer')}</span>
-            </button>
-          </div>
-
-          {/* Customer Modal */}
-          {isCustomerModalOpen && (
-            <div className="modalback show" onClick={(e) => { if (e.target === e.currentTarget) setIsCustomerModalOpen(false); }}>
-              <div className="modal">
-                <div className="panelhead">
-                  <div><h2>{customerEditId ? t('Edit') : t('Add customer')}</h2></div>
-                  <button type="button" className="btn ghost sm" onClick={() => setIsCustomerModalOpen(false)}>✕</button>
-                </div>
-                <form onSubmit={handleSaveCustomer}>
-                  <div className="formgrid">
-                    <div className="field">
-                      <label>{t('Customer Name *')}</label>
-                      <input value={cName} onChange={(e) => setCName(e.target.value)} required />
-                    </div>
-                    <div className="field">
-                      <label>{t('Mobile Number *')}</label>
-                      <input value={cPhone} onChange={(e) => setCPhone(e.target.value)} type="tel" required placeholder="01XXXXXXXXX" />
-                    </div>
-                    <div className="field">
-                      <label>{t('Company Name')}</label>
-                      <input value={cCompany} onChange={(e) => setCCompany(e.target.value)} />
-                    </div>
-                    <div className="field full">
-                      <label>{t('Address')}</label>
-                      <textarea value={cAddress} onChange={(e) => setCAddress(e.target.value)} style={{ minHeight: '44px' }} />
-                    </div>
-                  </div>
-                  <div className="rowactions">
-                    <button className="btn" type="submit">{t('Save Customer')}</button>
-                    <button
-                      className="btn ghost"
-                      type="button"
-                      onClick={() => {
-                        setCName('');
-                        setCCompany('');
-                        setCPhone('');
-                        setCAddress('');
-                      }}
-                    >
-                      {t('Clear')}
-                    </button>
-                  </div>
-                </form>
-              </div>
+          {currentUserPermissions.canAdd && (
+            <div className="panel addcust-trigger">
+              <button
+                type="button"
+                className="addcust-btn"
+                onClick={() => {
+                  setCustomerEditId(null);
+                  setCName('');
+                  setCCompany('');
+                  setCPhone('');
+                  setCAddress('');
+                  setIsCustomerModalOpen(true);
+                }}
+                aria-label="Add customer"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M2 20c1-4 4-6 8-6s7 2 8 6"/><path d="M19 8v6M16 11h6"/></svg>
+                <span>{t('Add customer')}</span>
+              </button>
             </div>
           )}
 
@@ -3013,14 +3191,14 @@ export default function App() {
                     <th>{t('Name')}</th>
                     <th>{t('Mobile')}</th>
                     <th>{t('Machine')}</th>
-                    <th>{t('Action')}</th>
+                    {(currentUserPermissions.canEdit || currentUserPermissions.canDelete) && <th>{t('Action')}</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {dbState.customers.filter(c =>
                     `${c.name} ${c.company || ''} ${c.phone} ${c.address || ''}`.toLowerCase().includes(customerSearch.toLowerCase())
                   ).length === 0 ? (
-                    <tr><td colSpan={4} className="empty">{t('No customers found')}</td></tr>
+                    <tr><td colSpan={(currentUserPermissions.canEdit || currentUserPermissions.canDelete) ? 4 : 3} className="empty">{t('No customers found')}</td></tr>
                   ) : (
                     dbState.customers
                       .filter(c => `${c.name} ${c.company || ''} ${c.phone} ${c.address || ''}`.toLowerCase().includes(customerSearch.toLowerCase()))
@@ -3038,26 +3216,34 @@ export default function App() {
                             <td>{c.name}</td>
                             <td>{c.phone}</td>
                             <td>{isBn ? bnd(mCount) : mCount}</td>
-                            <td>
-                              <button
-                                className="btn ghost sm"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleEditCustomer(c.id);
-                                }}
-                              >
-                                {t('Edit')}
-                              </button>{' '}
-                              <button
-                                className="btn red sm"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeleteCustomer(c.id);
-                                }}
-                              >
-                                {t('Delete')}
-                              </button>
-                            </td>
+                            {(currentUserPermissions.canEdit || currentUserPermissions.canDelete) && (
+                              <td>
+                                {currentUserPermissions.canEdit && (
+                                  <>
+                                    <button
+                                      className="btn ghost sm"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleEditCustomer(c.id);
+                                      }}
+                                    >
+                                      {t('Edit')}
+                                    </button>{' '}
+                                  </>
+                                )}
+                                {currentUserPermissions.canDelete && (
+                                  <button
+                                    className="btn red sm"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDeleteCustomer(c.id);
+                                    }}
+                                  >
+                                    {t('Delete')}
+                                  </button>
+                                )}
+                              </td>
+                            )}
                           </tr>
                         );
                       })
@@ -3079,49 +3265,53 @@ export default function App() {
                   </div>
                 </div>
                 <div className="rowactions no-print">
-                  <button
-                    className="btn ghost sm"
-                    onClick={() => {
-                      const custMachs = dbState.machines.filter(m => m.customerId === detailCustomerId);
-                      if (selectedMachineIds.length === custMachs.length) {
-                        setSelectedMachineIds([]);
-                      } else {
-                        setSelectedMachineIds(custMachs.map(m => m.id));
-                      }
-                    }}
-                  >
-                    {t('Select all')}
-                  </button>
-                  <button
-                    className="btn green sm"
-                    onClick={() => {
-                      const c = getCustomer(detailCustomerId);
-                      if (!c) return;
-                      const selected = dbState.machines.filter(m => m.customerId === detailCustomerId && selectedMachineIds.includes(m.id));
-                      if (selected.length === 0) {
-                        showToast('Select at least one machine to export');
-                        return;
-                      }
-                      const rows = selected.map(m => ({ m, c, e: getCurrentEntry(m.id) }));
-                      const topInfo = `<p>${c.company ? `Company: ${esc(c.company)} | ` : ''}Customer: ${esc(c.name)} | Mobile: ${esc(c.phone)} | Address: ${esc(c.address)}</p>`;
-                      openPrintWindow(`Selected Machine Renewal Report — ${c.name}`, topInfo + renderReportTableHtml(rows));
-                    }}
-                  >
-                    {t('Selected PDF')}{selectedMachineIds.length > 0 ? ` (${selectedMachineIds.length})` : ''}
-                  </button>
-                  <button
-                    className="btn ghost sm"
-                    onClick={() => {
-                      const c = getCustomer(detailCustomerId);
-                      if (!c) return;
-                      const allMachs = dbState.machines.filter(m => m.customerId === detailCustomerId);
-                      const rows = allMachs.map(m => ({ m, c, e: getCurrentEntry(m.id) }));
-                      const topInfo = `<p>${c.company ? `Company: ${esc(c.company)} | ` : ''}Customer: ${esc(c.name)} | Mobile: ${esc(c.phone)} | Address: ${esc(c.address)}</p>`;
-                      openPrintWindow(`Customer Machine Report — ${c.name}`, topInfo + renderReportTableHtml(rows));
-                    }}
-                  >
-                    {t('Customer PDF')}
-                  </button>
+                  {currentUserPermissions.canPdf && (
+                    <>
+                      <button
+                        className="btn ghost sm"
+                        onClick={() => {
+                          const custMachs = dbState.machines.filter(m => m.customerId === detailCustomerId);
+                          if (selectedMachineIds.length === custMachs.length) {
+                            setSelectedMachineIds([]);
+                          } else {
+                            setSelectedMachineIds(custMachs.map(m => m.id));
+                          }
+                        }}
+                      >
+                        {t('Select all')}
+                      </button>
+                      <button
+                        className="btn green sm"
+                        onClick={() => {
+                          const c = getCustomer(detailCustomerId);
+                          if (!c) return;
+                          const selected = dbState.machines.filter(m => m.customerId === detailCustomerId && selectedMachineIds.includes(m.id));
+                          if (selected.length === 0) {
+                            showToast('Select at least one machine to export');
+                            return;
+                          }
+                          const rows = selected.map(m => ({ m, c, e: getCurrentEntry(m.id) }));
+                          const topInfo = `<p>${c.company ? `Company: ${esc(c.company)} | ` : ''}Customer: ${esc(c.name)} | Mobile: ${esc(c.phone)} | Address: ${esc(c.address)}</p>`;
+                          openPrintWindow(`Selected Machine Renewal Report — ${c.name}`, topInfo + renderReportTableHtml(rows));
+                        }}
+                      >
+                        {t('Selected PDF')}{selectedMachineIds.length > 0 ? ` (${selectedMachineIds.length})` : ''}
+                      </button>
+                      <button
+                        className="btn ghost sm"
+                        onClick={() => {
+                          const c = getCustomer(detailCustomerId);
+                          if (!c) return;
+                          const allMachs = dbState.machines.filter(m => m.customerId === detailCustomerId);
+                          const rows = allMachs.map(m => ({ m, c, e: getCurrentEntry(m.id) }));
+                          const topInfo = `<p>${c.company ? `Company: ${esc(c.company)} | ` : ''}Customer: ${esc(c.name)} | Mobile: ${esc(c.phone)} | Address: ${esc(c.address)}</p>`;
+                          openPrintWindow(`Customer Machine Report — ${c.name}`, topInfo + renderReportTableHtml(rows));
+                        }}
+                      >
+                        {t('Customer PDF')}
+                      </button>
+                    </>
+                  )}
                   <button
                     className="btn ghost sm"
                     onClick={() => setDetailCustomerId(null)}
@@ -3147,19 +3337,21 @@ export default function App() {
                             <span className="mserial">{i + 1}</span>
                             <span>Machine {m.machineNo} • {m.model || 'Model N/A'}</span>
                           </h3>
-                          <label className="msel no-print">
-                            <input
-                              type="checkbox"
-                              className="mcheck"
-                              checked={isChecked}
-                              onChange={() => {
-                                setSelectedMachineIds(prev =>
-                                  prev.includes(m.id) ? prev.filter(x => x !== m.id) : [...prev, m.id]
-                                );
-                              }}
-                            />
-                            <span>{t('Select')}</span>
-                          </label>
+                          {currentUserPermissions.canPdf && (
+                            <label className="msel no-print">
+                              <input
+                                type="checkbox"
+                                className="mcheck"
+                                checked={isChecked}
+                                onChange={() => {
+                                  setSelectedMachineIds(prev =>
+                                    prev.includes(m.id) ? prev.filter(x => x !== m.id) : [...prev, m.id]
+                                  );
+                                }}
+                              />
+                              <span>{t('Select')}</span>
+                            </label>
+                          )}
                         </div>
                         <p>
                           Main Board ID: <b>{m.board || t('Not set')}</b>
@@ -3184,18 +3376,26 @@ export default function App() {
                           {t('Remaining:')} <b>{en ? (n! < 0 ? t(`${Math.abs(n!)} days overdue`) : n === 0 ? t('Expires today') : t(`${n} days left`)) : '—'}</b>
                         </p>
                         <div className="rowactions no-print">
-                          <button
-                            className="btn sm"
-                            onClick={() => {
-                              setECustomerId(detailCustomerId);
-                              setEMachineId(m.id);
-                              setIsEntryModalOpen(true);
-                              setActivePage('entry');
-                            }}
-                          >
-                            {t('Renew / Entry')}
-                          </button>
-                          {en && (
+                          {currentUserPermissions.canAdd && (
+                            <button
+                              className="btn sm"
+                              onClick={() => {
+                                setEntryEditId(null);
+                                setECustomerId(detailCustomerId);
+                                setEMachineId(m.id);
+                                setEPassword('');
+                                setEDays(30);
+                                setEDate(isoToday());
+                                setEExpiry(addDays(isoToday(), 30));
+                                setENote('');
+                                setIsEntryModalOpen(true);
+                                if (canAccessPage('entry')) setActivePage('entry');
+                              }}
+                            >
+                              {t('Renew / Entry')}
+                            </button>
+                          )}
+                          {en && currentUserPermissions.canEdit && (
                             <button
                               className="btn ghost sm"
                               onClick={() => handleEditEntry(en.id)}
@@ -3203,29 +3403,35 @@ export default function App() {
                               {t('Edit')}
                             </button>
                           )}
-                          <button
-                            className="btn ghost sm"
-                            onClick={() => handleEditMachine(m.id)}
-                          >
-                            {t('Edit Machine')}
-                          </button>
-                          <button
-                            className="btn red sm"
-                            onClick={() => handleDeleteMachine(m.id)}
-                          >
-                            {t('Delete')}
-                          </button>
-                          <button
-                            className="btn ghost sm"
-                            onClick={() => {
-                              const c = getCustomer(detailCustomerId);
-                              if (c) {
-                                openPrintWindow('Machine Renewal Report', renderReportTableHtml([{ m, c, e: en }]));
-                              }
-                            }}
-                          >
-                            {t('Machine PDF')}
-                          </button>
+                          {currentUserPermissions.canEdit && (
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => handleEditMachine(m.id)}
+                            >
+                              {t('Edit Machine')}
+                            </button>
+                          )}
+                          {currentUserPermissions.canDelete && (
+                            <button
+                              className="btn red sm"
+                              onClick={() => handleDeleteMachine(m.id)}
+                            >
+                              {t('Delete')}
+                            </button>
+                          )}
+                          {currentUserPermissions.canPdf && (
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => {
+                                const c = getCustomer(detailCustomerId);
+                                if (c) {
+                                  openPrintWindow('Machine Renewal Report', renderReportTableHtml([{ m, c, e: en }]));
+                                }
+                              }}
+                            >
+                              {t('Machine PDF')}
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -3235,104 +3441,30 @@ export default function App() {
             </div>
           )}
         </section>
+        )}
 
         {/* 3. MACHINES PAGE */}
+        {canAccessPage('machines') && (
         <section className={`page ${activePage === 'machines' ? 'active' : ''}`} id="machines">
-          <div className="panel addcust-trigger">
-            <button
-              type="button"
-              className="addcust-btn"
-              onClick={() => {
-                setMachineEditId(null);
-                setMCustomerId(dbState.customers[0]?.id || '');
-                setMNumber('');
-                setMModel('');
-                setMBoard('');
-                setMPassword('');
-                setIsMachineModalOpen(true);
-              }}
-              aria-label="Add machine"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h4M7 14h10"/><path d="M19 2v5M16.5 4.5h5"/></svg>
-              <span>{t('Add machine')}</span>
-            </button>
-          </div>
-
-          {/* Machine Modal */}
-          {isMachineModalOpen && (
-            <div className="modalback show" onClick={(e) => { if (e.target === e.currentTarget) setIsMachineModalOpen(false); }}>
-              <div className="modal entrymodal">
-                <div className="panelhead">
-                  <div><h2>{machineEditId ? t('Edit Machine') : t('Add machine')}</h2></div>
-                  <button type="button" className="btn ghost sm" onClick={() => setIsMachineModalOpen(false)}>✕</button>
-                </div>
-                <form onSubmit={handleSaveMachine}>
-                  <div className="formgrid">
-                    <div className="field">
-                      <label>{t('Select customer *')}</label>
-                      <select value={mCustomerId} onChange={(e) => setMCustomerId(e.target.value)} required>
-                        <option value="">{t('Select customer')}</option>
-                        {dbState.customers.map(c => (
-                          <option key={c.id} value={c.id}>{c.name} • {c.phone}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label>{t('Machine No *')}</label>
-                      <input
-                        value={mNumber}
-                        onChange={(e) => setMNumber(e.target.value)}
-                        style={{ maxWidth: '180px' }}
-                        required
-                        placeholder={t('Enter machine number')}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>{t('Machine Model *')}</label>
-                      <input
-                        value={mModel}
-                        onChange={(e) => setMModel(e.target.value)}
-                        required
-                        placeholder={t('Enter machine model')}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>{t('Main Board ID *')}</label>
-                      <input
-                        value={mBoard}
-                        onChange={(e) => setMBoard(e.target.value)}
-                        required
-                        placeholder={t('Enter main board ID')}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>{t('Machine Password')}</label>
-                      <input
-                        value={mPassword}
-                        onChange={(e) => setMPassword(e.target.value)}
-                        placeholder={t('Enter machine password')}
-                      />
-                    </div>
-                  </div>
-                  <div className="rowactions">
-                    <button className="btn" type="submit">
-                      {machineEditId ? t('Machine updated') : t('Save Machine')}
-                    </button>
-                    <button
-                      className="btn ghost"
-                      type="button"
-                      onClick={() => {
-                        setMNumber('');
-                        setMModel('');
-                        setMBoard('');
-                        setMPassword('');
-                      }}
-                    >
-                      {t('Clear')}
-                    </button>
-                  </div>
-                </form>
-              </div>
+          {currentUserPermissions.canAdd && (
+            <div className="panel addcust-trigger">
+              <button
+                type="button"
+                className="addcust-btn"
+                onClick={() => {
+                  setMachineEditId(null);
+                  setMCustomerId(dbState.customers[0]?.id || '');
+                  setMNumber('');
+                  setMModel('');
+                  setMBoard('');
+                  setMPassword('');
+                  setIsMachineModalOpen(true);
+                }}
+                aria-label="Add machine"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h4M7 14h10"/><path d="M19 2v5M16.5 4.5h5"/></svg>
+                <span>{t('Add machine')}</span>
+              </button>
             </div>
           )}
 
@@ -3366,7 +3498,7 @@ export default function App() {
                     <th>{t('Model')}</th>
                     <th>{t('Main Board ID')}</th>
                     <th>{t('Expires')}</th>
-                    <th>{t('Action')}</th>
+                    {(currentUserPermissions.canEdit || currentUserPermissions.canDelete || currentUserPermissions.canPdf) && <th>{t('Action')}</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -3377,7 +3509,7 @@ export default function App() {
                     const matchFilter = !machineCustomerFilter || m.customerId === machineCustomerFilter;
                     return matchQuery && matchFilter;
                   }).length === 0 ? (
-                    <tr><td colSpan={6} className="empty">{t('No machines found')}</td></tr>
+                    <tr><td colSpan={(currentUserPermissions.canEdit || currentUserPermissions.canDelete || currentUserPermissions.canPdf) ? 6 : 5} className="empty">{t('No machines found')}</td></tr>
                   ) : (
                     dbState.machines
                       .filter(m => {
@@ -3405,30 +3537,42 @@ export default function App() {
                                 </div>
                               )}
                             </td>
-                            <td>
-                              <button
-                                className="btn ghost sm"
-                                onClick={() => handleEditMachine(m.id)}
-                              >
-                                {t('Edit')}
-                              </button>{' '}
-                              <button
-                                className="btn red sm"
-                                onClick={() => handleDeleteMachine(m.id)}
-                              >
-                                {t('Delete')}
-                              </button>{' '}
-                              <button
-                                className="btn ghost sm"
-                                onClick={() => {
-                                  if (c) {
-                                    openPrintWindow('Machine Renewal Report', renderReportTableHtml([{ m, c, e: en }]));
-                                  }
-                                }}
-                              >
-                                PDF
-                              </button>
-                            </td>
+                            {(currentUserPermissions.canEdit || currentUserPermissions.canDelete || currentUserPermissions.canPdf) && (
+                              <td>
+                                {currentUserPermissions.canEdit && (
+                                  <>
+                                    <button
+                                      className="btn ghost sm"
+                                      onClick={() => handleEditMachine(m.id)}
+                                    >
+                                      {t('Edit')}
+                                    </button>{' '}
+                                  </>
+                                )}
+                                {currentUserPermissions.canDelete && (
+                                  <>
+                                    <button
+                                      className="btn red sm"
+                                      onClick={() => handleDeleteMachine(m.id)}
+                                    >
+                                      {t('Delete')}
+                                    </button>{' '}
+                                  </>
+                                )}
+                                {currentUserPermissions.canPdf && (
+                                  <button
+                                    className="btn ghost sm"
+                                    onClick={() => {
+                                      if (c) {
+                                        openPrintWindow('Machine Renewal Report', renderReportTableHtml([{ m, c, e: en }]));
+                                      }
+                                    }}
+                                  >
+                                    PDF
+                                  </button>
+                                )}
+                              </td>
+                            )}
                           </tr>
                         );
                       })
@@ -3438,147 +3582,33 @@ export default function App() {
             </div>
           </div>
         </section>
+        )}
 
         {/* 4. ENTRY (RENEWAL) PAGE */}
+        {canAccessPage('entry') && (
         <section className={`page ${activePage === 'entry' ? 'active' : ''}`} id="entry">
-          <div className="panel addcust-trigger">
-            <button
-              type="button"
-              className="addcust-btn"
-              onClick={() => {
-                setEntryEditId(null);
-                setECustomerId(dbState.customers[0]?.id || '');
-                const firstMach = dbState.machines.find(m => m.customerId === (dbState.customers[0]?.id || ''));
-                setEMachineId(firstMach?.id || '');
-                setEPassword('');
-                setEDays(30);
-                setEDate(isoToday());
-                setEExpiry(addDays(isoToday(), 30));
-                setENote('');
-                setIsEntryModalOpen(true);
-              }}
-              aria-label="New entry"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
-              <span>{t('New entry')}</span>
-            </button>
-          </div>
-
-          {/* Entry Modal */}
-          {isEntryModalOpen && (
-            <div className="modalback show" onClick={(e) => { if (e.target === e.currentTarget) setIsEntryModalOpen(false); }}>
-              <div className="modal entrymodal">
-                <div className="panelhead">
-                  <div><h2>{entryEditId ? t('Edit') : t('New entry')}</h2></div>
-                  <button type="button" className="btn ghost sm" onClick={() => setIsEntryModalOpen(false)}>✕</button>
-                </div>
-                <form onSubmit={handleSaveEntry}>
-                  <div className="formgrid">
-                    <div className="field">
-                      <label>{t('Customer Select *')}</label>
-                      <select
-                        value={eCustomerId}
-                        onChange={(e) => {
-                          const cid = e.target.value;
-                          setECustomerId(cid);
-                          const firstMach = dbState.machines.find(m => m.customerId === cid);
-                          setEMachineId(firstMach?.id || '');
-                        }}
-                        required
-                      >
-                        <option value="">{t('Select customer')}</option>
-                        {dbState.customers.map(c => (
-                          <option key={c.id} value={c.id}>{c.name} • {c.phone}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label>{t('Machine Select *')}</label>
-                      <select
-                        value={eMachineId}
-                        onChange={(e) => setEMachineId(e.target.value)}
-                        required
-                      >
-                        <option value="">{eCustomerId ? t('Select machine') : t('Select a customer first')}</option>
-                        {dbState.machines.filter(m => m.customerId === eCustomerId).map(m => (
-                          <option key={m.id} value={m.id}>{m.machineNo} • {m.model || 'Model N/A'}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label>{t('Machine No')}</label>
-                      <input value={getMachine(eMachineId)?.machineNo || ''} readOnly />
-                    </div>
-                    <div className="field">
-                      <label>{t('New machine password *')}</label>
-                      <input
-                        value={ePassword}
-                        onChange={(e) => setEPassword(e.target.value)}
-                        required
-                        placeholder={t('Enter new password')}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>{t('Term (days) *')}</label>
-                      <input
-                        type="number"
-                        min="1"
-                        step="1"
-                        value={eDays}
-                        onChange={(e) => {
-                          const d = e.target.value;
-                          setEDays(d);
-                          if (eDate && Number(d) > 0) {
-                            setEExpiry(addDays(eDate, d));
-                          }
-                        }}
-                        required
-                        placeholder="e.g. 30"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>{t('Entry Date')}</label>
-                      <input
-                        type="date"
-                        value={eDate}
-                        onChange={(e) => {
-                          const dt = e.target.value;
-                          setEDate(dt);
-                          if (dt && Number(eDays) > 0) {
-                            setEExpiry(addDays(dt, eDays));
-                          }
-                        }}
-                        required
-                      />
-                    </div>
-                    <div className="field">
-                      <label>{t('Expiry Date (Automatic)')}</label>
-                      <input value={eExpiry} readOnly />
-                    </div>
-                    <div className="field">
-                      <label>{t('Note')}</label>
-                      <input
-                        value={eNote}
-                        onChange={(e) => setENote(e.target.value)}
-                        placeholder={t('Payment / renewal note')}
-                      />
-                    </div>
-                  </div>
-                  <div className="rowactions">
-                    <button className="btn" type="submit">{t('Save Renewal Entry')}</button>
-                    <button
-                      className="btn ghost"
-                      type="button"
-                      onClick={() => {
-                        setEPassword('');
-                        setENote('');
-                      }}
-                    >
-                      {t('Clear')}
-                    </button>
-                  </div>
-                </form>
-              </div>
+          {currentUserPermissions.canAdd && (
+            <div className="panel addcust-trigger">
+              <button
+                type="button"
+                className="addcust-btn"
+                onClick={() => {
+                  setEntryEditId(null);
+                  setECustomerId(dbState.customers[0]?.id || '');
+                  const firstMach = dbState.machines.find(m => m.customerId === (dbState.customers[0]?.id || ''));
+                  setEMachineId(firstMach?.id || '');
+                  setEPassword('');
+                  setEDays(30);
+                  setEDate(isoToday());
+                  setEExpiry(addDays(isoToday(), 30));
+                  setENote('');
+                  setIsEntryModalOpen(true);
+                }}
+                aria-label="New entry"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
+                <span>{t('New entry')}</span>
+              </button>
             </div>
           )}
 
@@ -3604,7 +3634,7 @@ export default function App() {
                     <th>{t('Days')}</th>
                     <th>{t('Expiry Date')}</th>
                     <th>{t('Days left')}</th>
-                    <th>{t('Action')}</th>
+                    {(currentUserPermissions.canEdit || currentUserPermissions.canDelete) && <th>{t('Action')}</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -3614,7 +3644,7 @@ export default function App() {
                     const q = entrySearch.toLowerCase();
                     return `${c?.name || ''} ${m?.machineNo || ''} ${en.board}`.toLowerCase().includes(q);
                   }).length === 0 ? (
-                    <tr><td colSpan={7} className="empty">{t('No entries')}</td></tr>
+                    <tr><td colSpan={(currentUserPermissions.canEdit || currentUserPermissions.canDelete) ? 7 : 6} className="empty">{t('No entries')}</td></tr>
                   ) : (
                     [...dbState.entries]
                       .sort((a, b) => remaining(a.expiry) - remaining(b.expiry))
@@ -3636,20 +3666,28 @@ export default function App() {
                             <td>{isBn ? bnd(en.days) : en.days}</td>
                             <td>{en.expiry}</td>
                             <td>{n < 0 ? t(`${Math.abs(n)} days overdue`) : n === 0 ? t('Expires today') : t(`${n} days left`)}</td>
-                            <td>
-                              <button
-                                className="btn ghost sm"
-                                onClick={() => handleEditEntry(en.id)}
-                              >
-                                {t('Edit')}
-                              </button>{' '}
-                              <button
-                                className="btn red sm"
-                                onClick={() => handleDeleteEntry(en.id)}
-                              >
-                                {t('Delete')}
-                              </button>
-                            </td>
+                            {(currentUserPermissions.canEdit || currentUserPermissions.canDelete) && (
+                              <td>
+                                {currentUserPermissions.canEdit && (
+                                  <>
+                                    <button
+                                      className="btn ghost sm"
+                                      onClick={() => handleEditEntry(en.id)}
+                                    >
+                                      {t('Edit')}
+                                    </button>{' '}
+                                  </>
+                                )}
+                                {currentUserPermissions.canDelete && (
+                                  <button
+                                    className="btn red sm"
+                                    onClick={() => handleDeleteEntry(en.id)}
+                                  >
+                                    {t('Delete')}
+                                  </button>
+                                )}
+                              </td>
+                            )}
                           </tr>
                         );
                       })
@@ -3659,25 +3697,29 @@ export default function App() {
             </div>
           </div>
         </section>
+        )}
 
         {/* 5. REPORTS PAGE */}
+        {canAccessPage('reports') && (
         <section className={`page ${activePage === 'reports' ? 'active' : ''}`} id="reports">
           <div className="panel">
             <div className="panelhead">
               <div><h2>{t('PDF & Reports')}</h2></div>
-              <button
-                className="btn"
-                onClick={() => {
-                  const selected = activeEntriesList.filter(x => reportCheckedMachines.includes(x.m.id));
-                  if (selected.length === 0) {
-                    showToast('Select at least one machine to export');
-                    return;
-                  }
-                  openPrintWindow('Selected Machine Renewal Report', renderReportTableHtml(selected));
-                }}
-              >
-                {t('Selected PDF / Print')}
-              </button>
+              {currentUserPermissions.canPdf && (
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const selected = activeEntriesList.filter(x => reportCheckedMachines.includes(x.m.id));
+                    if (selected.length === 0) {
+                      showToast('Select at least one machine to export');
+                      return;
+                    }
+                    openPrintWindow('Selected Machine Renewal Report', renderReportTableHtml(selected));
+                  }}
+                >
+                  {t('Selected PDF / Print')}
+                </button>
+              )}
             </div>
 
             {/* Filter toolbar */}
@@ -3776,31 +3818,35 @@ export default function App() {
                 <input type="date" value={rTo} onChange={(e) => setRTo(e.target.value)} />
               </label>
 
-              <button
-                className="btn ghost sm"
-                onClick={() => setReportCheckedMachines(filteredReportItems.map(x => x.m.id))}
-              >
-                {t('Select all')}
-              </button>
-              <button
-                className="btn ghost sm"
-                onClick={() => setReportCheckedMachines([])}
-              >
-                {t('Clear selection')}
-              </button>
-              <button
-                className="btn green sm"
-                onClick={() => {
-                  if (filteredReportItems.length === 0) {
-                    showToast('No renewal entries');
-                    return;
-                  }
-                  const range = rFrom || rTo ? ` (${rFrom || '…'} to ${rTo || '…'})` : '';
-                  openPrintWindow(`Machine Renewal Report${range}`, renderReportTableHtml(filteredReportItems));
-                }}
-              >
-                {t('PDF / Print')}
-              </button>
+              {currentUserPermissions.canPdf && (
+                <>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => setReportCheckedMachines(filteredReportItems.map(x => x.m.id))}
+                  >
+                    {t('Select all')}
+                  </button>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => setReportCheckedMachines([])}
+                  >
+                    {t('Clear selection')}
+                  </button>
+                  <button
+                    className="btn green sm"
+                    onClick={() => {
+                      if (filteredReportItems.length === 0) {
+                        showToast('No renewal entries');
+                        return;
+                      }
+                      const range = rFrom || rTo ? ` (${rFrom || '…'} to ${rTo || '…'})` : '';
+                      openPrintWindow(`Machine Renewal Report${range}`, renderReportTableHtml(filteredReportItems));
+                    }}
+                  >
+                    {t('PDF / Print')}
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Reports Table */}
@@ -3808,7 +3854,7 @@ export default function App() {
               <table>
                 <thead>
                   <tr>
-                    <th>{t('Select')}</th>
+                    {currentUserPermissions.canPdf && <th>{t('Select')}</th>}
                     <th>{t('Customer')}</th>
                     <th>{t('Machine no.')}</th>
                     <th>{t('Model')}</th>
@@ -3816,30 +3862,32 @@ export default function App() {
                     <th>{t('Entry Date')}</th>
                     <th>{t('Expiry Date')}</th>
                     <th>{t('Days left')}</th>
-                    <th>PDF</th>
+                    {currentUserPermissions.canPdf && <th>PDF</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {filteredReportItems.length === 0 ? (
-                    <tr><td colSpan={9} className="empty">{t('No renewal entries')}</td></tr>
+                    <tr><td colSpan={currentUserPermissions.canPdf ? 9 : 7} className="empty">{t('No renewal entries')}</td></tr>
                   ) : (
                     filteredReportItems.map(x => {
                       const isChecked = reportCheckedMachines.includes(x.m.id);
                       const n = remaining(x.e.expiry);
                       return (
                         <tr key={x.m.id}>
-                          <td>
-                            <input
-                              type="checkbox"
-                              className="checkbox reportcheck"
-                              checked={isChecked}
-                              onChange={() => {
-                                setReportCheckedMachines(prev =>
-                                  prev.includes(x.m.id) ? prev.filter(id => id !== x.m.id) : [...prev, x.m.id]
-                                );
-                              }}
-                            />
-                          </td>
+                          {currentUserPermissions.canPdf && (
+                            <td>
+                              <input
+                                type="checkbox"
+                                className="checkbox reportcheck"
+                                checked={isChecked}
+                                onChange={() => {
+                                  setReportCheckedMachines(prev =>
+                                    prev.includes(x.m.id) ? prev.filter(id => id !== x.m.id) : [...prev, x.m.id]
+                                  );
+                                }}
+                              />
+                            </td>
+                          )}
                           <td>{x.c.name}</td>
                           <td>{x.m.machineNo}</td>
                           <td>{x.m.model || ''}</td>
@@ -3847,14 +3895,16 @@ export default function App() {
                           <td>{x.e.date}</td>
                           <td>{x.e.expiry}</td>
                           <td>{n < 0 ? t(`${Math.abs(n)} days overdue`) : n === 0 ? t('Expires today') : t(`${n} days left`)}</td>
-                          <td>
-                            <button
-                              className="btn ghost sm"
-                              onClick={() => openPrintWindow('Machine Renewal Report', renderReportTableHtml([x]))}
-                            >
-                              PDF
-                            </button>
-                          </td>
+                          {currentUserPermissions.canPdf && (
+                            <td>
+                              <button
+                                className="btn ghost sm"
+                                onClick={() => openPrintWindow('Machine Renewal Report', renderReportTableHtml([x]))}
+                              >
+                                PDF
+                              </button>
+                            </td>
+                          )}
                         </tr>
                       );
                     })
@@ -3864,8 +3914,10 @@ export default function App() {
             </div>
           </div>
         </section>
+        )}
 
         {/* 6. SETTINGS PAGE */}
+        {canAccessPage('settings') && (
         <section className={`page ${activePage === 'settings' ? 'active' : ''}`} id="settings">
           <div className="panel">
             <div className="panelhead">
@@ -3882,30 +3934,29 @@ export default function App() {
             </div>
           </div>
 
-          {/* User Management Section */}
+          {/* User Management Section (Owner / Admin only) */}
+          {currentUserPermissions.isOwnerOrAdmin && (
           <div className="panel">
             <div className="panelhead">
               <div>
                 <h2>{t('User Management')}</h2>
                 <div className="hint">Create users with Name, Email, Password, Role and control page/action permissions.</div>
               </div>
-              {currentUserPermissions.isOwnerOrAdmin && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => {
-                    setUserEditId(null);
-                    setUName('');
-                    setUEmail('');
-                    setUPassword('');
-                    setURole('Staff');
-                    setUPermissions(defaultPermissions);
-                    setIsUserModalOpen(true);
-                  }}
-                >
-                  + {t('Add User')}
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setUserEditId(null);
+                  setUName('');
+                  setUEmail('');
+                  setUPassword('');
+                  setURole('Staff');
+                  setUPermissions(defaultPermissions);
+                  setIsUserModalOpen(true);
+                }}
+              >
+                + {t('Add User')}
+              </button>
             </div>
             <div className="tablewrap">
               <table>
@@ -3927,12 +3978,8 @@ export default function App() {
                         <td>{u.email}</td>
                         <td><span className="tag ok">{u.role}</span></td>
                         <td>
-                          {currentUserPermissions.isOwnerOrAdmin && (
-                            <>
-                              <button className="btn ghost sm" onClick={() => handleEditUser(u.id)}>{t('Edit')}</button>{' '}
-                              <button className="btn red sm" onClick={() => handleDeleteUser(u.id)}>{t('Delete')}</button>
-                            </>
-                          )}
+                          <button className="btn ghost sm" onClick={() => handleEditUser(u.id)}>{t('Edit')}</button>{' '}
+                          <button className="btn red sm" onClick={() => handleDeleteUser(u.id)}>{t('Delete')}</button>
                         </td>
                       </tr>
                     ))
@@ -3941,6 +3988,7 @@ export default function App() {
               </table>
             </div>
           </div>
+          )}
 
           {/* Language Selection */}
           <div className="panel">
@@ -4082,7 +4130,8 @@ export default function App() {
             </form>
           </div>
 
-          {/* Security Password Form */}
+          {/* Security Password Form (Owner / Admin only) */}
+          {currentUserPermissions.isOwnerOrAdmin && (
           <div className="panel">
             <h2>{t('Security Password')}</h2>
             <form onSubmit={handleChangeAdminPassword}>
@@ -4122,6 +4171,7 @@ export default function App() {
               </div>
             </form>
           </div>
+          )}
 
           {/* Local Backup & Restore */}
           <div className="panel">
@@ -4130,21 +4180,27 @@ export default function App() {
               <button className="btn green" type="button" onClick={handleDownloadLocalBackup}>
                 {t('Download Backup')}
               </button>
-              <label className="btn ghost" htmlFor="restoreInput" style={{ cursor: 'pointer' }}>
-                {t('Restore Backup')}
-              </label>
-              <input
-                id="restoreInput"
-                type="file"
-                accept=".json,application/json"
-                hidden
-                onChange={handleRestoreLocalFile}
-              />
+              {(currentUserPermissions.isOwnerOrAdmin || (currentUserPermissions.canAdd && currentUserPermissions.canEdit)) && (
+                <>
+                  <label className="btn ghost" htmlFor="restoreInput" style={{ cursor: 'pointer' }}>
+                    {t('Restore Backup')}
+                  </label>
+                  <input
+                    id="restoreInput"
+                    type="file"
+                    accept=".json,application/json"
+                    hidden
+                    onChange={handleRestoreLocalFile}
+                  />
+                </>
+              )}
             </div>
           </div>
         </section>
+        )}
 
         {/* 7. RECYCLE BIN PAGE */}
+        {canAccessPage('recycle') && (
         <section className={`page ${activePage === 'recycle' ? 'active' : ''}`} id="recycle">
           <div className="panel">
             <div className="panelhead">
@@ -4157,32 +4213,40 @@ export default function App() {
                     <th>{t('Type')}</th>
                     <th>{t('Details')}</th>
                     <th>{t('Deleted At')}</th>
-                    <th>{t('Action')}</th>
+                    {(currentUserPermissions.canAdd || currentUserPermissions.canEdit || currentUserPermissions.canDelete) && <th>{t('Action')}</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {dbState.trash.length === 0 ? (
-                    <tr><td colSpan={4} className="empty">{t('The recycle bin is empty')}</td></tr>
+                    <tr><td colSpan={(currentUserPermissions.canAdd || currentUserPermissions.canEdit || currentUserPermissions.canDelete) ? 4 : 3} className="empty">{t('The recycle bin is empty')}</td></tr>
                   ) : (
                     dbState.trash.map(tr => (
                       <tr key={tr.id}>
                         <td>{tr.type}</td>
                         <td>{tr.label}</td>
                         <td>{tr.deleted}</td>
-                        <td>
-                          <button
-                            className="btn green sm"
-                            onClick={() => handleRestoreTrash(tr.id)}
-                          >
-                            {t('Restore')}
-                          </button>{' '}
-                          <button
-                            className="btn red sm"
-                            onClick={() => handlePermanentDelete(tr.id)}
-                          >
-                            {t('Delete Forever')}
-                          </button>
-                        </td>
+                        {(currentUserPermissions.canAdd || currentUserPermissions.canEdit || currentUserPermissions.canDelete) && (
+                          <td>
+                            {(currentUserPermissions.canAdd || currentUserPermissions.canEdit) && (
+                              <>
+                                <button
+                                  className="btn green sm"
+                                  onClick={() => handleRestoreTrash(tr.id)}
+                                >
+                                  {t('Restore')}
+                                </button>{' '}
+                              </>
+                            )}
+                            {currentUserPermissions.canDelete && (
+                              <button
+                                className="btn red sm"
+                                onClick={() => handlePermanentDelete(tr.id)}
+                              >
+                                {t('Delete Forever')}
+                              </button>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     ))
                   )}
@@ -4191,6 +4255,250 @@ export default function App() {
             </div>
           </div>
         </section>
+        )}
+
+        {/* Customer Modal */}
+        {isCustomerModalOpen && (
+          <div className="modalback show" onClick={(e) => { if (e.target === e.currentTarget) setIsCustomerModalOpen(false); }}>
+            <div className="modal">
+              <div className="panelhead">
+                <div><h2>{customerEditId ? t('Edit') : t('Add customer')}</h2></div>
+                <button type="button" className="btn ghost sm" onClick={() => setIsCustomerModalOpen(false)}>✕</button>
+              </div>
+              <form onSubmit={handleSaveCustomer}>
+                <div className="formgrid">
+                  <div className="field">
+                    <label>{t('Customer Name *')}</label>
+                    <input value={cName} onChange={(e) => setCName(e.target.value)} required />
+                  </div>
+                  <div className="field">
+                    <label>{t('Mobile Number *')}</label>
+                    <input value={cPhone} onChange={(e) => setCPhone(e.target.value)} type="tel" required placeholder="01XXXXXXXXX" />
+                  </div>
+                  <div className="field">
+                    <label>{t('Company Name')}</label>
+                    <input value={cCompany} onChange={(e) => setCCompany(e.target.value)} />
+                  </div>
+                  <div className="field full">
+                    <label>{t('Address')}</label>
+                    <textarea value={cAddress} onChange={(e) => setCAddress(e.target.value)} style={{ minHeight: '44px' }} />
+                  </div>
+                </div>
+                <div className="rowactions">
+                  <button className="btn" type="submit">{t('Save Customer')}</button>
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => {
+                      setCName('');
+                      setCCompany('');
+                      setCPhone('');
+                      setCAddress('');
+                    }}
+                  >
+                    {t('Clear')}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Machine Modal */}
+        {isMachineModalOpen && (
+          <div className="modalback show" onClick={(e) => { if (e.target === e.currentTarget) setIsMachineModalOpen(false); }}>
+            <div className="modal entrymodal">
+              <div className="panelhead">
+                <div><h2>{machineEditId ? t('Edit Machine') : t('Add machine')}</h2></div>
+                <button type="button" className="btn ghost sm" onClick={() => setIsMachineModalOpen(false)}>✕</button>
+              </div>
+              <form onSubmit={handleSaveMachine}>
+                <div className="formgrid">
+                  <div className="field">
+                    <label>{t('Select customer *')}</label>
+                    <select value={mCustomerId} onChange={(e) => setMCustomerId(e.target.value)} required>
+                      <option value="">{t('Select customer')}</option>
+                      {dbState.customers.map(c => (
+                        <option key={c.id} value={c.id}>{c.name} • {c.phone}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>{t('Machine No *')}</label>
+                    <input
+                      value={mNumber}
+                      onChange={(e) => setMNumber(e.target.value)}
+                      style={{ maxWidth: '180px' }}
+                      required
+                      placeholder={t('Enter machine number')}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{t('Machine Model *')}</label>
+                    <input
+                      value={mModel}
+                      onChange={(e) => setMModel(e.target.value)}
+                      required
+                      placeholder={t('Enter machine model')}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{t('Main Board ID *')}</label>
+                    <input
+                      value={mBoard}
+                      onChange={(e) => setMBoard(e.target.value)}
+                      required
+                      placeholder={t('Enter main board ID')}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{t('Machine Password')}</label>
+                    <input
+                      value={mPassword}
+                      onChange={(e) => setMPassword(e.target.value)}
+                      placeholder={t('Enter machine password')}
+                    />
+                  </div>
+                </div>
+                <div className="rowactions">
+                  <button className="btn" type="submit">
+                    {machineEditId ? t('Machine updated') : t('Save Machine')}
+                  </button>
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => {
+                      setMNumber('');
+                      setMModel('');
+                      setMBoard('');
+                      setMPassword('');
+                    }}
+                  >
+                    {t('Clear')}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Entry Modal */}
+        {isEntryModalOpen && (
+          <div className="modalback show" onClick={(e) => { if (e.target === e.currentTarget) setIsEntryModalOpen(false); }}>
+            <div className="modal entrymodal">
+              <div className="panelhead">
+                <div><h2>{entryEditId ? t('Edit') : t('New entry')}</h2></div>
+                <button type="button" className="btn ghost sm" onClick={() => setIsEntryModalOpen(false)}>✕</button>
+              </div>
+              <form onSubmit={handleSaveEntry}>
+                <div className="formgrid">
+                  <div className="field">
+                    <label>{t('Customer Select *')}</label>
+                    <select
+                      value={eCustomerId}
+                      onChange={(e) => {
+                        const cid = e.target.value;
+                        setECustomerId(cid);
+                        const firstMach = dbState.machines.find(m => m.customerId === cid);
+                        setEMachineId(firstMach?.id || '');
+                      }}
+                      required
+                    >
+                      <option value="">{t('Select customer')}</option>
+                      {dbState.customers.map(c => (
+                        <option key={c.id} value={c.id}>{c.name} • {c.phone}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>{t('Machine Select *')}</label>
+                    <select
+                      value={eMachineId}
+                      onChange={(e) => setEMachineId(e.target.value)}
+                      required
+                    >
+                      <option value="">{eCustomerId ? t('Select machine') : t('Select a customer first')}</option>
+                      {dbState.machines.filter(m => m.customerId === eCustomerId).map(m => (
+                        <option key={m.id} value={m.id}>{m.machineNo} • {m.model || 'Model N/A'}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>{t('Machine No')}</label>
+                    <input value={getMachine(eMachineId)?.machineNo || ''} readOnly />
+                  </div>
+                  <div className="field">
+                    <label>{t('New machine password *')}</label>
+                    <input
+                      value={ePassword}
+                      onChange={(e) => setEPassword(e.target.value)}
+                      required
+                      placeholder={t('Enter new password')}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{t('Term (days) *')}</label>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={eDays}
+                      onChange={(e) => {
+                        const d = e.target.value;
+                        setEDays(d);
+                        if (eDate && Number(d) > 0) {
+                          setEExpiry(addDays(eDate, d));
+                        }
+                      }}
+                      required
+                      placeholder="e.g. 30"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{t('Entry Date')}</label>
+                    <input
+                      type="date"
+                      value={eDate}
+                      onChange={(e) => {
+                        const dt = e.target.value;
+                        setEDate(dt);
+                        if (dt && Number(eDays) > 0) {
+                          setEExpiry(addDays(dt, eDays));
+                        }
+                      }}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{t('Expiry Date (Automatic)')}</label>
+                    <input value={eExpiry} readOnly />
+                  </div>
+                  <div className="field">
+                    <label>{t('Note')}</label>
+                    <input
+                      value={eNote}
+                      onChange={(e) => setENote(e.target.value)}
+                      placeholder={t('Payment / renewal note')}
+                    />
+                  </div>
+                </div>
+                <div className="rowactions">
+                  <button className="btn" type="submit">{t('Save Renewal Entry')}</button>
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => {
+                      setEPassword('');
+                      setENote('');
+                    }}
+                  >
+                    {t('Clear')}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
 
         {/* User Modal */}
         {isUserModalOpen && (
@@ -4216,7 +4524,16 @@ export default function App() {
                   </div>
                   <div className="field">
                     <label>{t('Role')}</label>
-                    <select value={uRole} onChange={(e) => setURole(e.target.value)}>
+                    <select
+                      value={uRole}
+                      onChange={(e) => {
+                        const roleVal = e.target.value;
+                        setURole(roleVal);
+                        if (roleVal === 'Admin') {
+                          setUPermissions(defaultPermissions);
+                        }
+                      }}
+                    >
                       <option value="Admin">Admin</option>
                       <option value="Staff">Staff</option>
                       <option value="Operator">Operator</option>
@@ -4228,9 +4545,11 @@ export default function App() {
                     <label style={{ fontWeight: 800, marginBottom: '8px', display: 'block' }}>Page Access Permissions</label>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
                       {Object.keys(uPermissions.pages).map(pageKey => (
-                        <label key={pageKey} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '14px', textTransform: 'capitalize' }}>
+                        <label key={pageKey} style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '14px', textTransform: 'capitalize' }}>
                           <input
                             type="checkbox"
+                            className="checkbox"
+                            style={{ width: '16px', height: '16px', margin: 0, flexShrink: 0 }}
                             checked={(uPermissions.pages as any)[pageKey]}
                             onChange={(e) => {
                               const checked = e.target.checked;
@@ -4240,7 +4559,7 @@ export default function App() {
                               }));
                             }}
                           />
-                          {pageKey}
+                          <span>{pageKey}</span>
                         </label>
                       ))}
                     </div>
@@ -4250,9 +4569,11 @@ export default function App() {
                     <label style={{ fontWeight: 800, marginBottom: '8px', display: 'block' }}>Action Permissions (Add, Edit, Delete, PDF)</label>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px' }}>
                       {Object.keys(uPermissions.actions).map(actionKey => (
-                        <label key={actionKey} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '14px', textTransform: 'uppercase' }}>
+                        <label key={actionKey} style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '14px', textTransform: 'uppercase' }}>
                           <input
                             type="checkbox"
+                            className="checkbox"
+                            style={{ width: '16px', height: '16px', margin: 0, flexShrink: 0 }}
                             checked={(uPermissions.actions as any)[actionKey]}
                             onChange={(e) => {
                               const checked = e.target.checked;
@@ -4262,7 +4583,7 @@ export default function App() {
                               }));
                             }}
                           />
-                          {actionKey}
+                          <span>{actionKey}</span>
                         </label>
                       ))}
                     </div>
