@@ -18,6 +18,7 @@ import {
   googleSignIn,
   logout,
   getAccessToken,
+  setCachedAccessToken,
   handleFirestoreError,
   OperationType
 } from './firebase';
@@ -413,6 +414,16 @@ export default function App() {
 
   const effectiveOwnerEmail = (dbState.settings?.ownerEmail || 'itawhid27apk@gmail.com').trim().toLowerCase();
   const effectiveOwnerName = (dbState.settings?.ownerName || 'Admin').trim();
+  const configuredDriveEmail = (
+    dbState.settings?.driveAccountEmail ||
+    dbState.settings?.ownerEmail ||
+    effectiveOwnerEmail
+  ).trim().toLowerCase();
+  const isBackupAccountConfigured = Boolean(
+    dbState.settings?.driveAccountEmail ||
+    dbState.settings?.ownerEmail ||
+    dbState.settings?.lastDriveBackupFile
+  );
   const isOwnerConfigured = Boolean(
     dbState.settings?.ownerEmail ||
     (dbState.settings?.adminPassword && dbState.settings.adminPassword !== '1234') ||
@@ -492,6 +503,18 @@ export default function App() {
         : em === 'itawhid27apk@gmail.com' || em === 'selcompany99@gmail.com';
 
       if (matchesOwnerEmail && pw === latestAdminPassword) {
+        const autoConfigUpdates: Partial<Settings> = {};
+        if (!latestSettings?.ownerEmail) autoConfigUpdates.ownerEmail = em;
+        if (!latestSettings?.driveAccountEmail) autoConfigUpdates.driveAccountEmail = em;
+        if (Object.keys(autoConfigUpdates).length > 0) {
+          setDbState(prev => ({
+            ...prev,
+            settings: { ...prev.settings, ...autoConfigUpdates },
+          }));
+          if (sessionUser) {
+            setDoc(doc(db, 'settings', 'config'), autoConfigUpdates, { merge: true }).catch(() => {});
+          }
+        }
         const ownerSession = {
           email: em,
           name: (latestSettings?.ownerName || 'Admin').trim(),
@@ -621,6 +644,7 @@ export default function App() {
           ...prev.settings,
           ownerName: name,
           ownerEmail: em,
+          driveAccountEmail: em,
           adminPassword: pw,
         },
       }));
@@ -629,7 +653,7 @@ export default function App() {
       if (sessionUser) {
         await setDoc(
           doc(db, 'settings', 'config'),
-          { ownerName: name, ownerEmail: em, adminPassword: pw },
+          { ownerName: name, ownerEmail: em, driveAccountEmail: em, adminPassword: pw },
           { merge: true }
         );
       }
@@ -1276,39 +1300,93 @@ export default function App() {
     };
   }, [currentUser]);
 
-  // Automatic Google Drive backup trigger (debounced by 30 seconds upon database change)
+  // Track latest cloud data modification timestamp (so Owner's connected Drive can catch up on Staff edits)
+  const markCloudDataChanged = useCallback(() => {
+    const nowIso = new Date().toISOString();
+    setDbState(prev => ({
+      ...prev,
+      settings: { ...prev.settings, lastDataChangedAt: nowIso },
+    }));
+    if (auth.currentUser || currentUser) {
+      setDoc(doc(db, 'settings', 'config'), { lastDataChangedAt: nowIso }, { merge: true }).catch(() => {});
+    }
+  }, [currentUser]);
+
+  const lastAutoBackedSignatureRef = useRef<string>('');
+
+  // Automatic Google Drive backup trigger (debounced on data changes & catches up on Staff edits)
   useEffect(() => {
     if (!isGoogleConnected || !dbState.settings?.autoBackupDrive) return;
+
+    const dataSignature = `${dbState.customers.length}|${dbState.machines.length}|${dbState.entries.length}|${dbState.customers.map(c => c.updatedAt || c.id).join(',')}|${dbState.machines.map(m => m.updatedAt || m.id).join(',')}|${dbState.entries.map(e => e.created || e.id).join(',')}`;
+    const hasPendingStaffChanges = Boolean(
+      dbState.settings?.lastDataChangedAt &&
+      (!dbState.settings?.lastDriveBackupIso || dbState.settings.lastDataChangedAt > dbState.settings.lastDriveBackupIso)
+    );
+
+    if (dataSignature === lastAutoBackedSignatureRef.current && !hasPendingStaffChanges) {
+      return;
+    }
 
     if (autoBackupTimerRef.current) {
       clearTimeout(autoBackupTimerRef.current);
     }
 
+    const delayMs = hasPendingStaffChanges ? 4000 : 30000;
+
     autoBackupTimerRef.current = setTimeout(async () => {
       try {
         const token = await getAccessToken();
-        if (token) {
-          const res = await uploadBackupToDrive(dbState, token);
-          setDbState(prev => ({
-            ...prev,
-            settings: {
-              ...prev.settings,
-              lastDriveBackupTime: new Date().toLocaleTimeString(),
-              lastDriveBackupFile: res.name,
-            },
-          }));
+        if (!token) return;
+        const res = await uploadBackupToDrive(dbState, token);
+        const timeStr = new Date().toLocaleTimeString();
+        const isoNow = new Date().toISOString();
+        const connectedEm = (currentUser?.email || dbState.settings?.driveAccountEmail || effectiveOwnerEmail).trim().toLowerCase();
+        lastAutoBackedSignatureRef.current = dataSignature;
+
+        setDbState(prev => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            driveAccountEmail: connectedEm,
+            lastDriveBackupTime: timeStr,
+            lastDriveBackupFile: res.name,
+            lastDriveBackupIso: isoNow,
+          },
+        }));
+
+        if (auth.currentUser || currentUser) {
+          await setDoc(doc(db, 'settings', 'config'), {
+            driveAccountEmail: connectedEm,
+            lastDriveBackupTime: timeStr,
+            lastDriveBackupFile: res.name,
+            lastDriveBackupIso: isoNow,
+          }, { merge: true });
         }
-      } catch (e) {
+      } catch (e: any) {
+        if (String(e?.message || '').includes('401')) {
+          setCachedAccessToken(null);
+        }
         console.warn('Auto backup to Drive skipped:', e);
       }
-    }, 30000);
+    }, delayMs);
 
     return () => {
       if (autoBackupTimerRef.current) {
         clearTimeout(autoBackupTimerRef.current);
       }
     };
-  }, [dbState.customers, dbState.machines, dbState.entries, isGoogleConnected, dbState.settings?.autoBackupDrive]);
+  }, [
+    dbState.customers,
+    dbState.machines,
+    dbState.entries,
+    dbState.settings?.lastDataChangedAt,
+    dbState.settings?.lastDriveBackupIso,
+    dbState.settings?.autoBackupDrive,
+    isGoogleConnected,
+    currentUser,
+    effectiveOwnerEmail,
+  ]);
 
   // Helpers to get Customer / Machine / Current Entry
   const getCustomer = useCallback((id: string) => dbState.customers.find(c => c.id === id), [dbState.customers]);
@@ -1349,22 +1427,35 @@ export default function App() {
   };
 
   // Google Sign In
-  const handleGoogleSignIn = async () => {
-    if (!currentUserPermissions.isOwnerOrAdmin) return;
+  const handleGoogleSignIn = async (quiet = false): Promise<{ user: User; accessToken: string } | null> => {
+    if (!currentUserPermissions.isOwnerOrAdmin) return null;
     try {
       setAuthError(null);
-      showToast('Signing in with Google...');
-      const res = await googleSignIn();
+      if (!quiet) showToast('Signing in with Google...');
+      const hint = dbState.settings?.driveAccountEmail || dbState.settings?.ownerEmail || undefined;
+      const res = await googleSignIn(hint);
       if (res?.user) {
+        const connectedEmail = (res.user.email || res.verifiedEmails?.[0] || effectiveOwnerEmail).trim().toLowerCase();
         setCurrentUser(res.user);
         setAuthError(null);
-        showToast('Successfully connected with Google & Firebase Live Sync!');
+        setDbState(prev => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            driveAccountEmail: connectedEmail,
+          },
+        }));
+        await setDoc(doc(db, 'settings', 'config'), { driveAccountEmail: connectedEmail }, { merge: true });
+        if (!quiet) showToast(`Google Drive connected (${connectedEmail})!`);
+        return { user: res.user, accessToken: res.accessToken };
       }
+      return null;
     } catch (e: any) {
       console.error('Google sign-in error:', e);
       const msg = formatAuthError(e);
       setAuthError(msg);
       showToast(msg, 7000);
+      return null;
     }
   };
 
@@ -1377,7 +1468,7 @@ export default function App() {
     setIsLiveSync(Boolean(anonUser));
     showToast(
       anonUser
-        ? 'Disconnected from Google Drive. Live cloud sync remains active.'
+        ? 'Disconnected Google Drive session on this browser. Live cloud sync remains active.'
         : 'Signed out. Local storage mode active.'
     );
   };
@@ -1386,27 +1477,50 @@ export default function App() {
   const handleManualDriveBackup = async () => {
     try {
       setIsBackingUpDrive(true);
-      const token = await getAccessToken();
+      let token = await getAccessToken();
       if (!token) {
-        showToast('Please sign in with Google first.');
-        await handleGoogleSignIn();
-        return;
+        const signInRes = await handleGoogleSignIn(true);
+        token = signInRes?.accessToken || (await getAccessToken());
+        if (!token) {
+          showToast('Please complete Google sign-in to upload backup.');
+          return;
+        }
       }
-      const res = await uploadBackupToDrive(dbState, token);
+
+      let res: { id: string; name: string };
+      try {
+        res = await uploadBackupToDrive(dbState, token);
+      } catch (uploadErr: any) {
+        if (String(uploadErr?.message || '').includes('401')) {
+          setCachedAccessToken(null);
+          const reAuth = await handleGoogleSignIn(true);
+          if (!reAuth?.accessToken) throw uploadErr;
+          res = await uploadBackupToDrive(dbState, reAuth.accessToken);
+        } else {
+          throw uploadErr;
+        }
+      }
+
       const timeStr = new Date().toLocaleTimeString();
+      const isoNow = new Date().toISOString();
+      const connectedEm = (auth.currentUser?.email || dbState.settings?.driveAccountEmail || effectiveOwnerEmail).trim().toLowerCase();
+
       setDbState(prev => ({
         ...prev,
         settings: {
           ...prev.settings,
+          driveAccountEmail: connectedEm,
           lastDriveBackupTime: timeStr,
           lastDriveBackupFile: res.name,
+          lastDriveBackupIso: isoNow,
         },
       }));
-      if (currentUser) {
+      if (auth.currentUser || currentUser) {
         await setDoc(doc(db, 'settings', 'config'), {
-          ...dbState.settings,
+          driveAccountEmail: connectedEm,
           lastDriveBackupTime: timeStr,
           lastDriveBackupFile: res.name,
+          lastDriveBackupIso: isoNow,
         }, { merge: true });
       }
       showToast(`Backup saved to Google Drive: ${res.name}`);
@@ -1421,14 +1535,29 @@ export default function App() {
   // Open Drive Backups List
   const handleOpenDriveRestore = async () => {
     try {
-      const token = await getAccessToken();
+      let token = await getAccessToken();
       if (!token) {
-        showToast('Please sign in with Google first.');
-        await handleGoogleSignIn();
-        return;
+        const signInRes = await handleGoogleSignIn(true);
+        token = signInRes?.accessToken || (await getAccessToken());
+        if (!token) {
+          showToast('Please complete Google sign-in to load backups.');
+          return;
+        }
       }
       showToast('Fetching backups from Google Drive...');
-      const list = await listDriveBackups(token);
+      let list: DriveBackupFile[];
+      try {
+        list = await listDriveBackups(token);
+      } catch (listErr: any) {
+        if (String(listErr?.message || '').includes('401')) {
+          setCachedAccessToken(null);
+          const reAuth = await handleGoogleSignIn(true);
+          if (!reAuth?.accessToken) throw listErr;
+          list = await listDriveBackups(reAuth.accessToken);
+        } else {
+          throw listErr;
+        }
+      }
       setDriveBackups(list);
       setIsDriveModalOpen(true);
     } catch (err: any) {
@@ -1646,6 +1775,7 @@ export default function App() {
     if (currentUser) {
       try {
         await setDoc(doc(db, 'customers', id), newCust);
+        markCloudDataChanged();
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `customers/${id}`);
       }
@@ -1733,6 +1863,7 @@ export default function App() {
           en.forEach(e => batch.delete(doc(db, 'entries', e.id)));
           newTrash.forEach(tr => batch.set(doc(db, 'trash', tr.id), tr));
           await batch.commit();
+          markCloudDataChanged();
         } catch (err) {
           handleFirestoreError(err, OperationType.DELETE, `customers/${id}`);
         }
@@ -1775,6 +1906,7 @@ export default function App() {
     if (currentUser) {
       try {
         await setDoc(doc(db, 'machines', id), newMach);
+        markCloudDataChanged();
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `machines/${id}`);
       }
@@ -1849,6 +1981,7 @@ export default function App() {
           en.forEach(e => batch.delete(doc(db, 'entries', e.id)));
           newTrash.forEach(tr => batch.set(doc(db, 'trash', tr.id), tr));
           await batch.commit();
+          markCloudDataChanged();
         } catch (err) {
           handleFirestoreError(err, OperationType.DELETE, `machines/${id}`);
         }
@@ -1912,6 +2045,7 @@ export default function App() {
         batch.set(doc(db, 'entries', id), newEntry);
         batch.set(doc(db, 'machines', m.id), { password: newEntry.password }, { merge: true });
         await batch.commit();
+        markCloudDataChanged();
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `entries/${id}`);
       }
@@ -1980,6 +2114,7 @@ export default function App() {
           batch.delete(doc(db, 'entries', id));
           batch.set(doc(db, 'trash', trashItem.id), trashItem);
           await batch.commit();
+          markCloudDataChanged();
         } catch (err) {
           handleFirestoreError(err, OperationType.DELETE, `entries/${id}`);
         }
@@ -2019,6 +2154,7 @@ export default function App() {
           batch.set(doc(db, 'entries', item.item.id), item.item);
         }
         await batch.commit();
+        markCloudDataChanged();
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `trash/${id}`);
       }
@@ -4133,13 +4269,30 @@ export default function App() {
               <div style={{ marginTop: '10px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginBottom: '16px' }}>
                   <div>
-                    <div style={{ fontSize: '15px', fontWeight: 800 }}>
-                      {isGoogleConnected ? 'Google Account Connected' : 'Not connected to Google'}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '15px', fontWeight: 800 }}>
+                      <span>
+                        {isGoogleConnected
+                          ? (isBn ? `অনার ব্যাকআপ অ্যাকাউন্ট সংযুক্ত (${configuredDriveEmail})` : `Owner Backup Connected (${configuredDriveEmail})`)
+                          : isBackupAccountConfigured
+                            ? (isBn ? `অনার ব্যাকআপ অ্যাকাউন্ট: ${configuredDriveEmail}` : `Owner Backup Account: ${configuredDriveEmail}`)
+                            : (isBn ? `প্রধান ব্যাকআপ অ্যাকাউন্ট: ${configuredDriveEmail}` : `Main Backup Account: ${configuredDriveEmail}`)}
+                      </span>
+                      {(isGoogleConnected || currentUser) && (
+                        <span className="tag ok" style={{ fontSize: '11px' }}>
+                          {isGoogleConnected
+                            ? (isBn ? 'ড্রাইভ সক্রিয়' : 'Drive Active')
+                            : (isBn ? 'অটো ক্লাউড সিঙ্ক চালু' : 'Auto Cloud Sync Active')}
+                        </span>
+                      )}
                     </div>
-                    <div className="hint">
+                    <div className="hint" style={{ marginTop: '4px' }}>
                       {isGoogleConnected
-                        ? 'Live real-time sync with Firebase and automatic backup to Google Drive is active.'
-                        : 'Sign in to enable automatic Google Drive backups and restore.'}
+                        ? (isBn
+                            ? 'লাইভ ক্লাউড সিঙ্ক এবং আপনার Google Drive অ্যাকাউন্টে অটোমেটিক ব্যাকআপ এই ব্রাউজারে সক্রিয় রয়েছে।'
+                            : 'Live real-time cloud sync and automatic backup to your Google Drive are active.')
+                        : (isBn
+                            ? 'মালিক বা ইউজার (Staff) যেকোনো ব্রাউজার থেকে কাজ করলে ডেটা অটোমেটিক মালিকের ক্লাউড ডাটাবেসে সেভ হয় এবং মালিকের Google Drive-এ ব্যাকআপ হয়। এই ব্রাউজার থেকে সরাসরি Drive ফাইল আপলোড/রিস্টোর করতে চাইলে একবার নিচে যাচাই করুন।'
+                            : 'All work by Owner or Staff from any browser automatically saves to the Owner Cloud Database and backs up to the Owner Google Drive. Verify Google below only if you want to upload or restore Drive files directly from this browser.')}
                     </div>
                   </div>
                   {isGoogleConnected ? (
@@ -4147,7 +4300,7 @@ export default function App() {
                       {t('Sign Out')}
                     </button>
                   ) : (
-                    <button className="gsi-material-button" onClick={handleGoogleSignIn}>
+                    <button className="gsi-material-button" onClick={() => handleGoogleSignIn(false)}>
                       <div className="gsi-material-button-state"></div>
                       <div className="gsi-material-button-content-wrapper">
                         <div className="gsi-material-button-icon">
@@ -4159,7 +4312,9 @@ export default function App() {
                             <path fill="none" d="M0 0h48v48H0z"></path>
                           </svg>
                         </div>
-                        <span className="gsi-material-button-contents">{t('Sign in with Google')}</span>
+                        <span className="gsi-material-button-contents">
+                          {isBn ? 'এই ব্রাউজারে Google যাচাই করুন' : t('Sign in with Google')}
+                        </span>
                       </div>
                     </button>
                   )}

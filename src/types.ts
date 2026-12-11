@@ -73,10 +73,13 @@ export interface Settings {
   lang?: 'en' | 'bn';
   ownerEmail?: string;
   ownerName?: string;
+  driveAccountEmail?: string;
   adminPassword?: string;
   autoBackupDrive?: boolean;
   lastDriveBackupTime?: string;
   lastDriveBackupFile?: string;
+  lastDriveBackupIso?: string;
+  lastDataChangedAt?: string;
 }
 
 export interface StitchCareDB {
