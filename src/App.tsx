@@ -275,6 +275,7 @@ export default function App() {
 
   // Auth & Cloud State
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [isLiveSync, setIsLiveSync] = useState(false);
   const [driveBackups, setDriveBackups] = useState<DriveBackupFile[]>([]);
   const [isDriveModalOpen, setIsDriveModalOpen] = useState(false);
@@ -286,6 +287,7 @@ export default function App() {
   const [detailCustomerId, setDetailCustomerId] = useState<string | null>(null);
   const [selectedMachineIds, setSelectedMachineIds] = useState<string[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   // Admin Password Modal
   const [adminModal, setAdminModal] = useState<{
@@ -377,10 +379,29 @@ export default function App() {
     return text;
   }, [isBn]);
 
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, duration = 4000) => {
     setToastMessage(t(msg));
-    setTimeout(() => setToastMessage(null), 3500);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMessage(null), duration);
   }, [t]);
+
+  const formatAuthError = useCallback((e: any) => {
+    const code = e?.code || '';
+    const host = window.location.hostname;
+    if (code === 'auth/unauthorized-domain') {
+      return `Domain "${host}" is not authorized in Firebase. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`;
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return 'Sign-in popup was closed before completing. If Google showed Error 403 (Access blocked), add your Gmail to Test Users or Publish App in Google Cloud Console.';
+    }
+    if (code === 'auth/operation-not-allowed') {
+      return 'Google Sign-In is disabled in Firebase Console → Authentication → Sign-in method.';
+    }
+    if (code === 'auth/network-request-failed') {
+      return 'Network error while connecting to Google. Check your internet connection and try again.';
+    }
+    return `Sign-in failed (${code || 'error'}): ${e?.message || 'Please try again.'}`;
+  }, []);
 
   // Save to LocalStorage whenever dbState changes
   useEffect(() => {
@@ -392,14 +413,20 @@ export default function App() {
     const unsub = initAuth(
       (user) => {
         setCurrentUser(user);
+        setAuthError(null);
       },
       () => {
         setCurrentUser(null);
         setIsLiveSync(false);
+      },
+      (err) => {
+        const msg = formatAuthError(err);
+        setAuthError(msg);
+        showToast(msg, 7000);
       }
     );
     return () => unsub();
-  }, []);
+  }, [formatAuthError, showToast]);
 
   // Sync settings inputs when dbState updates
   useEffect(() => {
@@ -569,15 +596,19 @@ export default function App() {
   // Google Sign In
   const handleGoogleSignIn = async () => {
     try {
+      setAuthError(null);
       showToast('Signing in with Google...');
       const res = await googleSignIn();
       if (res?.user) {
         setCurrentUser(res.user);
+        setAuthError(null);
         showToast('Successfully connected with Google & Firebase Live Sync!');
       }
     } catch (e: any) {
-      console.error(e);
-      showToast('Sign-in failed. Please try again.');
+      console.error('Google sign-in error:', e);
+      const msg = formatAuthError(e);
+      setAuthError(msg);
+      showToast(msg, 7000);
     }
   };
 
@@ -2638,6 +2669,11 @@ export default function App() {
                   </button>
                 )}
               </div>
+              {authError && !currentUser && (
+                <div style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '10px', background: '#fef2f2', border: '1px solid #fecaca', color: '#b42318', fontSize: '13.5px' }}>
+                  {authError}
+                </div>
+              )}
 
               <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '14px' }}>
                 <button

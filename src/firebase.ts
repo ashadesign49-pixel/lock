@@ -3,6 +3,8 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut,
   onAuthStateChanged,
   User
@@ -78,14 +80,31 @@ testConnection();
 
 const provider = new GoogleAuthProvider();
 provider.addScope('https://www.googleapis.com/auth/drive.file');
+provider.setCustomParameters({ prompt: 'select_account' });
 
 let cachedAccessToken: string | null = null;
 let isSigningIn = false;
 
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string | null) => void,
-  onAuthFailure?: () => void
+  onAuthFailure?: () => void,
+  onAuthError?: (error: any) => void
 ) => {
+  getRedirectResult(auth)
+    .then((result) => {
+      if (result) {
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        cachedAccessToken = credential?.accessToken || (credential as any)?.accessToken || null;
+        if (onAuthSuccess && result.user) {
+          onAuthSuccess(result.user, cachedAccessToken);
+        }
+      }
+    })
+    .catch((err) => {
+      console.error('Redirect sign-in error:', err);
+      if (onAuthError) onAuthError(err);
+    });
+
   return onAuthStateChanged(auth, async (user: User | null) => {
     if (user) {
       if (onAuthSuccess) onAuthSuccess(user, cachedAccessToken);
@@ -99,10 +118,18 @@ export const initAuth = (
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    cachedAccessToken = credential?.accessToken || (credential as any)?.accessToken || null;
-    return { user: result.user, accessToken: cachedAccessToken || '' };
+    try {
+      const result = await signInWithPopup(auth, provider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      cachedAccessToken = credential?.accessToken || (credential as any)?.accessToken || null;
+      return { user: result.user, accessToken: cachedAccessToken || '' };
+    } catch (popupErr: any) {
+      if (popupErr?.code === 'auth/popup-blocked') {
+        await signInWithRedirect(auth, provider);
+        return null;
+      }
+      throw popupErr;
+    }
   } catch (error: any) {
     console.error('Sign in error:', error);
     throw error;
