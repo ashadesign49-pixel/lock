@@ -294,6 +294,7 @@ export default function App() {
   // Auth & Cloud State
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const isGoogleConnected = Boolean(currentUser && !currentUser.isAnonymous);
+  const [hasDriveToken, setHasDriveToken] = useState(false);
   const [cloudSettingsChecked, setCloudSettingsChecked] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -419,11 +420,6 @@ export default function App() {
     dbState.settings?.ownerEmail ||
     effectiveOwnerEmail
   ).trim().toLowerCase();
-  const isBackupAccountConfigured = Boolean(
-    dbState.settings?.driveAccountEmail ||
-    dbState.settings?.ownerEmail ||
-    dbState.settings?.lastDriveBackupFile
-  );
   const isOwnerConfigured = Boolean(
     dbState.settings?.ownerEmail ||
     (dbState.settings?.adminPassword && dbState.settings.adminPassword !== '1234') ||
@@ -1163,12 +1159,14 @@ export default function App() {
   // Auth state listener
   useEffect(() => {
     const unsub = initAuth(
-      (user) => {
+      (user, token) => {
         setCurrentUser(user);
+        setHasDriveToken(Boolean(token));
         setAuthError(null);
       },
       () => {
         setCurrentUser(null);
+        setHasDriveToken(false);
         setIsLiveSync(false);
         setCloudSettingsChecked(true);
       },
@@ -1316,7 +1314,7 @@ export default function App() {
 
   // Automatic Google Drive backup trigger (debounced on data changes & catches up on Staff edits)
   useEffect(() => {
-    if (!isGoogleConnected || !dbState.settings?.autoBackupDrive) return;
+    if (!isGoogleConnected || !hasDriveToken || !dbState.settings?.autoBackupDrive) return;
 
     const dataSignature = `${dbState.customers.length}|${dbState.machines.length}|${dbState.entries.length}|${dbState.customers.map(c => c.updatedAt || c.id).join(',')}|${dbState.machines.map(m => m.updatedAt || m.id).join(',')}|${dbState.entries.map(e => e.created || e.id).join(',')}`;
     const hasPendingStaffChanges = Boolean(
@@ -1332,12 +1330,15 @@ export default function App() {
       clearTimeout(autoBackupTimerRef.current);
     }
 
-    const delayMs = hasPendingStaffChanges ? 4000 : 30000;
+    const delayMs = hasPendingStaffChanges || !dbState.settings?.lastDriveBackupIso ? 3000 : 15000;
 
     autoBackupTimerRef.current = setTimeout(async () => {
       try {
         const token = await getAccessToken();
-        if (!token) return;
+        if (!token) {
+          setHasDriveToken(false);
+          return;
+        }
         const res = await uploadBackupToDrive(dbState, token);
         const timeStr = new Date().toLocaleTimeString();
         const isoNow = new Date().toISOString();
@@ -1366,6 +1367,7 @@ export default function App() {
       } catch (e: any) {
         if (String(e?.message || '').includes('401')) {
           setCachedAccessToken(null);
+          setHasDriveToken(false);
         }
         console.warn('Auto backup to Drive skipped:', e);
       }
@@ -1384,6 +1386,7 @@ export default function App() {
     dbState.settings?.lastDriveBackupIso,
     dbState.settings?.autoBackupDrive,
     isGoogleConnected,
+    hasDriveToken,
     currentUser,
     effectiveOwnerEmail,
   ]);
@@ -1437,6 +1440,7 @@ export default function App() {
       if (res?.user) {
         const connectedEmail = (res.user.email || res.verifiedEmails?.[0] || effectiveOwnerEmail).trim().toLowerCase();
         setCurrentUser(res.user);
+        setHasDriveToken(Boolean(res.accessToken));
         setAuthError(null);
         setDbState(prev => ({
           ...prev,
@@ -1465,10 +1469,11 @@ export default function App() {
     await logout();
     const anonUser = await ensureFirebaseSession();
     setCurrentUser(anonUser);
+    setHasDriveToken(false);
     setIsLiveSync(Boolean(anonUser));
     showToast(
       anonUser
-        ? 'Disconnected Google Drive session on this browser. Live cloud sync remains active.'
+        ? 'Signed out from Google Drive.'
         : 'Signed out. Local storage mode active.'
     );
   };
@@ -1493,6 +1498,7 @@ export default function App() {
       } catch (uploadErr: any) {
         if (String(uploadErr?.message || '').includes('401')) {
           setCachedAccessToken(null);
+          setHasDriveToken(false);
           const reAuth = await handleGoogleSignIn(true);
           if (!reAuth?.accessToken) throw uploadErr;
           res = await uploadBackupToDrive(dbState, reAuth.accessToken);
@@ -1551,6 +1557,7 @@ export default function App() {
       } catch (listErr: any) {
         if (String(listErr?.message || '').includes('401')) {
           setCachedAccessToken(null);
+          setHasDriveToken(false);
           const reAuth = await handleGoogleSignIn(true);
           if (!reAuth?.accessToken) throw listErr;
           list = await listDriveBackups(reAuth.accessToken);
@@ -4267,35 +4274,11 @@ export default function App() {
             <div className="panel">
               <h2>{t('Google Drive Backup & Sync')}</h2>
               <div style={{ marginTop: '10px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginBottom: '16px' }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '15px', fontWeight: 800 }}>
-                      <span>
-                        {isGoogleConnected
-                          ? (isBn ? `অনার ব্যাকআপ অ্যাকাউন্ট সংযুক্ত (${configuredDriveEmail})` : `Owner Backup Connected (${configuredDriveEmail})`)
-                          : isBackupAccountConfigured
-                            ? (isBn ? `অনার ব্যাকআপ অ্যাকাউন্ট: ${configuredDriveEmail}` : `Owner Backup Account: ${configuredDriveEmail}`)
-                            : (isBn ? `প্রধান ব্যাকআপ অ্যাকাউন্ট: ${configuredDriveEmail}` : `Main Backup Account: ${configuredDriveEmail}`)}
-                      </span>
-                      {(isGoogleConnected || currentUser) && (
-                        <span className="tag ok" style={{ fontSize: '11px' }}>
-                          {isGoogleConnected
-                            ? (isBn ? 'ড্রাইভ সক্রিয়' : 'Drive Active')
-                            : (isBn ? 'অটো ক্লাউড সিঙ্ক চালু' : 'Auto Cloud Sync Active')}
-                        </span>
-                      )}
-                    </div>
-                    <div className="hint" style={{ marginTop: '4px' }}>
-                      {isGoogleConnected
-                        ? (isBn
-                            ? 'লাইভ ক্লাউড সিঙ্ক এবং আপনার Google Drive অ্যাকাউন্টে অটোমেটিক ব্যাকআপ এই ব্রাউজারে সক্রিয় রয়েছে।'
-                            : 'Live real-time cloud sync and automatic backup to your Google Drive are active.')
-                        : (isBn
-                            ? 'মালিক বা ইউজার (Staff) যেকোনো ব্রাউজার থেকে কাজ করলে ডেটা অটোমেটিক মালিকের ক্লাউড ডাটাবেসে সেভ হয় এবং মালিকের Google Drive-এ ব্যাকআপ হয়। এই ব্রাউজার থেকে সরাসরি Drive ফাইল আপলোড/রিস্টোর করতে চাইলে একবার নিচে যাচাই করুন।'
-                            : 'All work by Owner or Staff from any browser automatically saves to the Owner Cloud Database and backs up to the Owner Google Drive. Verify Google below only if you want to upload or restore Drive files directly from this browser.')}
-                    </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', marginBottom: '14px' }}>
+                  <div style={{ fontSize: '14.5px', fontWeight: 700 }}>
+                    {configuredDriveEmail}
                   </div>
-                  {isGoogleConnected ? (
+                  {isGoogleConnected && hasDriveToken ? (
                     <button className="btn ghost sm" onClick={handleGoogleSignOut}>
                       {t('Sign Out')}
                     </button>
@@ -4312,14 +4295,12 @@ export default function App() {
                             <path fill="none" d="M0 0h48v48H0z"></path>
                           </svg>
                         </div>
-                        <span className="gsi-material-button-contents">
-                          {isBn ? 'এই ব্রাউজারে Google যাচাই করুন' : t('Sign in with Google')}
-                        </span>
+                        <span className="gsi-material-button-contents">{t('Sign in with Google')}</span>
                       </div>
                     </button>
                   )}
                 </div>
-                {authError && !isGoogleConnected && (
+                {authError && !(isGoogleConnected && hasDriveToken) && (
                   <div style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '10px', background: '#fef2f2', border: '1px solid #fecaca', color: '#b42318', fontSize: '13.5px' }}>
                     {authError}
                   </div>
@@ -4363,7 +4344,7 @@ export default function App() {
                     }}
                   />
                   <label htmlFor="autoDriveCheck" style={{ cursor: 'pointer' }}>
-                    {t('Automatic Drive Backup')} (automatically saves snapshots to Google Drive on data changes)
+                    {t('Automatic Drive Backup')}
                   </label>
                 </div>
 
