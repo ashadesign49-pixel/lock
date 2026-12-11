@@ -409,6 +409,18 @@ export default function App() {
   const effectiveOwnerName = (dbState.settings?.ownerName || 'Admin').trim();
   const isOwnerConfigured = Boolean(dbState.settings?.ownerEmail);
 
+  const isOwnerEmail = useCallback((email?: string | null) => {
+    if (!email) return false;
+    const em = email.trim().toLowerCase();
+    const configuredOwner = (dbState.settings?.ownerEmail || '').trim().toLowerCase();
+    return (
+      em === 'itawhid27apk@gmail.com' ||
+      em === 'selcompany99@gmail.com' ||
+      (configuredOwner && em === configuredOwner) ||
+      em === effectiveOwnerEmail
+    );
+  }, [dbState.settings?.ownerEmail, effectiveOwnerEmail]);
+
   const handleAppLogin = (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
@@ -417,9 +429,9 @@ export default function App() {
 
     const adminPass = dbState.settings?.adminPassword || dbState.adminPassword || '1234';
 
-    if (em === effectiveOwnerEmail && pw === adminPass) {
+    if (isOwnerEmail(em) && pw === adminPass) {
       const ownerSession = {
-        email: effectiveOwnerEmail,
+        email: em,
         name: effectiveOwnerName,
         role: 'Admin',
         permissions: defaultPermissions
@@ -443,6 +455,72 @@ export default function App() {
     }
 
     setLoginError('Invalid Gmail or Password. Please check and try again.');
+  };
+
+  const handleGoogleAppLogin = async () => {
+    try {
+      setLoginError(null);
+      const res = await googleSignIn();
+      if (!res?.user) {
+        setLoginError(isBn ? 'গুগল সাইন-ইন সম্পন্ন হয়নি।' : 'Google sign-in did not complete.');
+        return;
+      }
+      const verifiedList = res.verifiedEmails?.length
+        ? res.verifiedEmails
+        : res.user.email
+          ? [res.user.email.trim().toLowerCase()]
+          : [];
+      const signedEm = (res.user.email || verifiedList[0] || '').trim().toLowerCase();
+
+      if (isOwnerEmail(signedEm) || verifiedList.some(em => isOwnerEmail(em))) {
+        setAppUser({
+          email: signedEm || effectiveOwnerEmail,
+          name: effectiveOwnerName,
+          role: 'Admin',
+          permissions: defaultPermissions
+        });
+        setCurrentUser(res.user);
+        showToast(isBn ? 'গুগল দিয়ে সফলভাবে লগইন হয়েছে!' : 'Signed in with Google successfully!');
+        return;
+      }
+
+      let matchedUser = (dbState.users || []).find(u =>
+        verifiedList.includes(u.email.toLowerCase()) || u.email.toLowerCase() === signedEm
+      );
+      if (!matchedUser) {
+        try {
+          const snap = await getDocs(collection(db, 'users'));
+          const fetchedUsers: UserAccount[] = [];
+          snap.forEach(d => fetchedUsers.push(d.data() as UserAccount));
+          if (fetchedUsers.length > 0) {
+            setDbState(prev => ({ ...prev, users: fetchedUsers }));
+          }
+          matchedUser = fetchedUsers.find(u =>
+            verifiedList.includes(u.email.toLowerCase()) || u.email.toLowerCase() === signedEm
+          );
+        } catch {}
+      }
+
+      if (matchedUser) {
+        setAppUser({
+          email: matchedUser.email,
+          name: matchedUser.name,
+          role: matchedUser.role,
+          permissions: matchedUser.permissions || defaultPermissions
+        });
+        setCurrentUser(res.user);
+        showToast(`Welcome back, ${matchedUser.name}!`);
+        return;
+      }
+
+      setLoginError(
+        isBn
+          ? `আপনার গুগল অ্যাকাউন্ট (${signedEm}) এই সফটওয়্যারে রেজিস্টার করা নেই।`
+          : `Google account (${signedEm}) is not registered in this application.`
+      );
+    } catch (err: any) {
+      setLoginError(formatAuthError(err));
+    }
   };
 
   const handleAppLogout = () => {
@@ -590,7 +668,7 @@ export default function App() {
       return;
     }
 
-    const isOwner = em === effectiveOwnerEmail;
+    const isOwner = isOwnerEmail(em);
     const matchedUser = (dbState.users || []).find(u => u.email.toLowerCase() === em);
 
     if (!isOwner && !matchedUser && (currentUser || (dbState.users || []).length > 0)) {
@@ -688,49 +766,36 @@ export default function App() {
     try {
       setForgotLoading(true);
       const res = await googleSignIn(targetEm);
-      if (!res?.user?.email) {
+      if (!res?.user) {
         setForgotError(isBn ? 'গুগল ভেরিফিকেশন সম্পন্ন হয়নি।' : 'Google verification did not complete.');
         return;
       }
 
-      const signedEm = res.user.email.trim().toLowerCase();
-      if (signedEm !== targetEm) {
-        const isOwner = signedEm === effectiveOwnerEmail;
-        let isExistingUser = (dbState.users || []).some(u => u.email.toLowerCase() === signedEm);
-        if (!isExistingUser && !isOwner) {
-          try {
-            const snap = await getDocs(collection(db, 'users'));
-            const fetchedUsers: UserAccount[] = [];
-            snap.forEach(d => fetchedUsers.push(d.data() as UserAccount));
-            if (fetchedUsers.length > 0) {
-              setDbState(prev => ({ ...prev, users: fetchedUsers }));
-            }
-            isExistingUser = fetchedUsers.some(u => u.email.toLowerCase() === signedEm);
-          } catch {}
-        }
+      const verifiedList = res.verifiedEmails?.length
+        ? res.verifiedEmails
+        : res.user.email
+          ? [res.user.email.trim().toLowerCase()]
+          : [];
+      const signedEm = (res.user.email || verifiedList[0] || '').trim().toLowerCase();
 
-        if (isOwner || isExistingUser) {
-          setForgotEmail(signedEm);
-          setCurrentUser(res.user);
-          setVerifiedEmail(signedEm);
-          setForgotStep('reset');
-          setForgotSuccess(
-            isBn
-              ? `Google অ্যাকাউন্ট (${signedEm}) যাচাই সফল হয়েছে! নতুন পাসওয়ার্ড সেট করুন।`
-              : `Google account (${signedEm}) verified! Set your new password below.`
-          );
-          return;
-        }
+      const isTargetOwner = isOwnerEmail(targetEm);
+      const isSignedOwner = isOwnerEmail(signedEm) || verifiedList.some(em => isOwnerEmail(em));
 
-        setForgotError(
+      if (isTargetOwner || isSignedOwner) {
+        const ownerEmailToSet = targetEm || signedEm || effectiveOwnerEmail;
+        setForgotEmail(ownerEmailToSet);
+        setCurrentUser(res.user);
+        setVerifiedEmail(ownerEmailToSet);
+        setForgotStep('reset');
+        setForgotSuccess(
           isBn
-            ? `আপনি গুগল পপ-আপে ${signedEm} অ্যাকাউন্টটি সিলেক্ট করেছেন, কিন্তু বক্সে ${targetEm} দিয়েছিলেন। অনুগ্রহ করে আবার বাটনে চাপ দিয়ে গুগল পপ-আপ থেকে ${targetEm} অ্যাকাউন্টটি বেছে নিন।`
-            : `Signed in as ${signedEm}, which does not match ${targetEm}. Please click again and select ${targetEm} in the Google popup.`
+            ? 'Google অ্যাকাউন্ট যাচাই সফল হয়েছে! এখন নতুন পাসওয়ার্ড সেট করুন।'
+            : 'Google account verified! Set your new password below.'
         );
         return;
       }
 
-      if (targetEm !== effectiveOwnerEmail) {
+      if (verifiedList.includes(targetEm)) {
         let userExists = (dbState.users || []).some(u => u.email.toLowerCase() === targetEm);
         if (!userExists) {
           const snap = await getDocs(collection(db, 'users'));
@@ -742,19 +807,57 @@ export default function App() {
           userExists = fetchedUsers.some(u => u.email.toLowerCase() === targetEm);
         }
         if (!userExists) {
-          setForgotError(isBn ? 'এই জিমেইল দিয়ে কোনো ইউজার অ্যাকাউন্ট পাওয়া যায়নি।' : 'No user account found with this Gmail address.');
+          setForgotError(isBn ? 'এই জিমেইল দিয়ে কোনো অ্যাকাউন্ট পাওয়া যায়নি।' : 'No account found with this Gmail address.');
           return;
         }
+
+        setCurrentUser(res.user);
+        setVerifiedEmail(targetEm);
+        setForgotStep('reset');
+        setForgotSuccess(
+          isBn
+            ? 'Google অ্যাকাউন্ট যাচাই হয়েছে। এখন নতুন পাসওয়ার্ড সেট করুন।'
+            : 'Google account verified! Set your new password below.'
+        );
+        return;
       }
 
-      setCurrentUser(res.user);
-      setVerifiedEmail(targetEm);
-      setForgotStep('reset');
-      setForgotSuccess(
-        isBn
-          ? 'গুগল অ্যাকাউন্ট যাচাই হয়েছে। এখন নতুন পাসওয়ার্ড সেট করুন।'
-          : 'Google account verified! Set your new password below.'
+      let matchedUserEmail = verifiedList.find(em =>
+        (dbState.users || []).some(u => u.email.toLowerCase() === em)
       );
+      if (!matchedUserEmail) {
+        try {
+          const snap = await getDocs(collection(db, 'users'));
+          const fetchedUsers: UserAccount[] = [];
+          snap.forEach(d => fetchedUsers.push(d.data() as UserAccount));
+          if (fetchedUsers.length > 0) {
+            setDbState(prev => ({ ...prev, users: fetchedUsers }));
+          }
+          matchedUserEmail = verifiedList.find(em =>
+            fetchedUsers.some(u => u.email.toLowerCase() === em)
+          );
+        } catch {}
+      }
+
+      if (matchedUserEmail) {
+        setForgotEmail(matchedUserEmail);
+        setCurrentUser(res.user);
+        setVerifiedEmail(matchedUserEmail);
+        setForgotStep('reset');
+        setForgotSuccess(
+          isBn
+            ? `Google অ্যাকাউন্ট (${matchedUserEmail}) যাচাই সফল হয়েছে! নতুন পাসওয়ার্ড সেট করুন।`
+            : `Google account (${matchedUserEmail}) verified! Set your new password below.`
+        );
+        return;
+      }
+
+      setForgotError(
+        isBn
+          ? `আপনার গুগল অ্যাকাউন্ট (${signedEm}) এই সফটওয়্যারে পাওয়া যায়নি।`
+          : `Google account (${signedEm}) was not found in this application.`
+      );
+      return;
     } catch (err: any) {
       setForgotError(formatAuthError(err));
     } finally {
@@ -782,7 +885,7 @@ export default function App() {
 
     try {
       setForgotLoading(true);
-      if (em === effectiveOwnerEmail) {
+      if (isOwnerEmail(em)) {
         setDbState(prev => ({
           ...prev,
           adminPassword: forgotNewPass,
@@ -835,7 +938,7 @@ export default function App() {
         actions: defaultPermissions.actions
       };
     }
-    if (appUser.email.trim().toLowerCase() === effectiveOwnerEmail || appUser.role === 'Admin') {
+    if (isOwnerEmail(appUser.email) || appUser.role === 'Admin') {
       return {
         isOwnerOrAdmin: true,
         pages: appUser.permissions?.pages || defaultPermissions.pages,
@@ -847,7 +950,7 @@ export default function App() {
       pages: appUser.permissions?.pages || defaultPermissions.pages,
       actions: appUser.permissions?.actions || defaultPermissions.actions
     };
-  }, [appUser, effectiveOwnerEmail]);
+  }, [appUser, isOwnerEmail]);
 
   // Settings Forms
   const [sName, setSName] = useState(dbState.settings?.name || '');
@@ -2074,6 +2177,35 @@ export default function App() {
                   }}
                 >
                   {isBn ? 'সাইন ইন' : 'Sign In'}
+                </button>
+
+                <div style={{ display: 'flex', alignItems: 'center', margin: '14px 0', color: '#94a3b8', fontSize: '12px' }}>
+                  <div style={{ flex: 1, height: '1px', background: '#e2e8f0' }} />
+                  <span style={{ padding: '0 10px', fontWeight: 600 }}>{isBn ? 'অথবা' : 'OR'}</span>
+                  <div style={{ flex: 1, height: '1px', background: '#e2e8f0' }} />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleGoogleAppLogin}
+                  className="gsi-material-button"
+                  style={{ width: '100%', justifyContent: 'center' }}
+                >
+                  <div className="gsi-material-button-state"></div>
+                  <div className="gsi-material-button-content-wrapper">
+                    <div className="gsi-material-button-icon">
+                      <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
+                        <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                        <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                        <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                        <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                        <path fill="none" d="M0 0h48v48H0z"></path>
+                      </svg>
+                    </div>
+                    <span className="gsi-material-button-contents">
+                      {isBn ? 'Google দিয়ে সরাসরি সাইন ইন করুন' : 'Sign in with Google'}
+                    </span>
+                  </div>
                 </button>
               </form>
 

@@ -7,6 +7,7 @@ import {
   getRedirectResult,
   signOut,
   onAuthStateChanged,
+  getAdditionalUserInfo,
   User
 } from 'firebase/auth';
 import {
@@ -115,10 +116,21 @@ export const initAuth = (
   });
 };
 
-export const googleSignIn = async (loginHint?: string): Promise<{ user: User; accessToken: string } | null> => {
+export const googleSignIn = async (
+  loginHint?: string
+): Promise<{ user: User; accessToken: string; verifiedEmails: string[] } | null> => {
   try {
     isSigningIn = true;
+    if (loginHint && auth.currentUser) {
+      try {
+        await signOut(auth);
+        cachedAccessToken = null;
+      } catch {}
+    }
+
     const authProvider = new GoogleAuthProvider();
+    authProvider.addScope('email');
+    authProvider.addScope('profile');
     authProvider.addScope('https://www.googleapis.com/auth/drive.file');
     authProvider.setCustomParameters({
       prompt: 'select_account',
@@ -128,7 +140,41 @@ export const googleSignIn = async (loginHint?: string): Promise<{ user: User; ac
       const result = await signInWithPopup(auth, authProvider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       cachedAccessToken = credential?.accessToken || (credential as any)?.accessToken || null;
-      return { user: result.user, accessToken: cachedAccessToken || '' };
+
+      const emailSet = new Set<string>();
+      if (result.user?.email) emailSet.add(result.user.email.trim().toLowerCase());
+      result.user?.providerData?.forEach(p => {
+        if (p?.email) emailSet.add(p.email.trim().toLowerCase());
+      });
+      const additionalInfo = getAdditionalUserInfo(result);
+      const profileEmail = (additionalInfo?.profile as any)?.email;
+      if (typeof profileEmail === 'string' && profileEmail.trim()) {
+        emailSet.add(profileEmail.trim().toLowerCase());
+      }
+
+      if (cachedAccessToken) {
+        try {
+          const controller = new AbortController();
+          const tid = setTimeout(() => controller.abort(), 4000);
+          const uRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${cachedAccessToken}` },
+            signal: controller.signal,
+          });
+          clearTimeout(tid);
+          if (uRes.ok) {
+            const uData = await uRes.json();
+            if (typeof uData?.email === 'string' && uData.email.trim() && uData.email_verified !== false) {
+              emailSet.add(uData.email.trim().toLowerCase());
+            }
+          }
+        } catch {}
+      }
+
+      return {
+        user: result.user,
+        accessToken: cachedAccessToken || '',
+        verifiedEmails: Array.from(emailSet),
+      };
     } catch (popupErr: any) {
       if (popupErr?.code === 'auth/popup-blocked') {
         await signInWithRedirect(auth, authProvider);
